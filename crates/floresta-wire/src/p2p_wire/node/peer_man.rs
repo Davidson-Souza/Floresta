@@ -323,19 +323,15 @@ where
             }
         }
 
+        // Every peer with a completed handshake is connected, regardless of its connection kind.
+        // Keeping this state accurate prevents the address manager from selecting the same
+        // endpoint while a feeler, extra, or soon-to-be-disconnected peer is still alive.
+        self.address_man
+            .update_set_service_flag(version.address_id, version.services)
+            .update_set_state(version.address_id, AddressState::Connected);
+
         if version.kind == ConnectionKind::Feeler {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            self.address_man
-                .update_set_service_flag(version.address_id, version.services)
-                .update_set_state(version.address_id, AddressState::Tried(now));
-
-            debug!(
-                "Feeler peer {peer} completed handshake; marking address tried and disconnecting"
-            );
+            debug!("Feeler peer {peer} completed handshake; disconnecting");
             self.send_to_peer(peer, NodeRequest::Shutdown)?;
             return Ok(());
         }
@@ -345,15 +341,6 @@ where
             self.send_to_peer(peer, NodeRequest::GetAddresses)?;
             self.inflight
                 .insert(InflightRequests::GetAddresses, (peer, Instant::now()));
-
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
-
-            self.address_man
-                .update_set_service_flag(version.address_id, version.services)
-                .update_set_state(version.address_id, AddressState::Tried(now));
 
             return Ok(());
         }
@@ -411,18 +398,6 @@ where
                         peer_data.services, needs
                     );
                     peer_data.channel.send(NodeRequest::Shutdown)?;
-                    self.address_man.update_set_state(
-                        version.address_id,
-                        AddressState::Tried(
-                            SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_secs(),
-                        ),
-                    );
-
-                    self.address_man
-                        .update_set_service_flag(version.address_id, version.services);
 
                     return Ok(());
                 }
@@ -463,10 +438,6 @@ where
                     .or_default()
                     .push(peer);
             }
-
-            self.address_man
-                .update_set_state(version.address_id, AddressState::Connected)
-                .update_set_service_flag(version.address_id, version.services);
 
             self.peer_ids.push(peer);
 
@@ -801,6 +772,7 @@ where
                 }
             }
 
+            // Increase the banscore and try banning the peer if needed, then re-request
             if let Err(e) = self.redo_inflight_request(&req) {
                 // CRITICAL: never drop the request, so we retry it later, on the next tick.
                 // Keep the old timestamp so it stays expired.
