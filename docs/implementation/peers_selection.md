@@ -226,6 +226,26 @@ address remains outside the candidate pool until disconnection changes its state
 
 This implements sequential weighted sampling without replacement.
 
+## Timed-out service claims
+
+A request timeout is evidence that the current connection cannot provide the claimed service, but
+it is not proof of malicious behavior: the local network may have failed while the request was in
+flight. Floresta therefore disconnects non-manual peers as `Unresponsive` without adding banscore.
+Manual peers retain completed connections and retry timed-out data requests. Missing address
+replies only disconnect short-lived peers. Failed retries retain their expired timestamps so
+they remain eligible for retry on the next maintenance tick.
+
+For service-specific requests, the timed-out capability is removed from both the live peer and its
+address-manager entry:
+
+- an Utreexo proof timeout removes `UTREEXO`, including during IBD;
+- an Utreexo state timeout removes `UTREEXO_ARCHIVE`.
+
+The disconnected address enters `Failed`, receiving the normal retry and failure-recovery
+penalties. A later successful handshake may advertise and restore the service bits. This lets an
+honest peer recover after a local outage while making repeated false claims progressively less
+attractive.
+
 ## Feeler connections
 
 Feeler connections are intentionally separate. They uniformly select an address that is not banned, connected, or already in flight, without applying service preferences. The selected feeler address is still reserved so another concurrent attempt cannot select it.

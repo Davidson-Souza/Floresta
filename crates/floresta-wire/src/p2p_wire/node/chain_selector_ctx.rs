@@ -661,7 +661,8 @@ where
                 // TODO: Check for a nonempty archive peer list to avoid panicking after disconnection.
                 let has_peers = self
                     .peer_by_service
-                    .contains_key(&service_flags::UTREEXO_ARCHIVE.into());
+                    .get(&service_flags::UTREEXO_ARCHIVE.into())
+                    .is_some_and(|peers| !peers.is_empty());
 
                 if self.config.pow_fraud_proofs && has_peers {
                     self.check_tips().await?;

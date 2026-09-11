@@ -1457,6 +1457,32 @@ impl AddressMan {
         self
     }
 
+    /// Records a request timeout and stops trusting the affected service claim for this session.
+    ///
+    /// A later successful handshake may advertise the service again. This is deliberately a
+    /// downgrade rather than a ban because a local network outage is indistinguishable from an
+    /// unresponsive remote peer.
+    pub(crate) fn mark_services_unreliable(
+        &mut self,
+        idx: usize,
+        unreliable: ServiceFlags,
+    ) -> Option<ServiceFlags> {
+        let address = self.addresses.get_mut(&idx)?;
+        let current = address.services;
+        let current_verified = address.verified_services;
+        let removed = (current.to_u64() | current_verified.to_u64()) & unreliable.to_u64();
+        if removed == 0 {
+            return Some(current);
+        }
+
+        let updated = ServiceFlags::from(current.to_u64() & !unreliable.to_u64());
+        address.services = updated;
+        address.verified_services =
+            ServiceFlags::from(current_verified.to_u64() & !unreliable.to_u64());
+        self.update_peer_services_buckets(idx);
+        Some(updated)
+    }
+
     /// Returns the file path to the seeds file for the given network
     const fn get_net_seeds(network: Network) -> &'static str {
         match network {
@@ -2583,6 +2609,64 @@ mod test {
                 .values()
                 .all(|addr| matches!(addr.state, AddressState::Banned(_)))
         );
+    }
+
+    #[test]
+    fn archive_timeout_preserves_pruned_utreexo_capability() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let utreexo: ServiceFlags = service_flags::UTREEXO.into();
+        let archive: ServiceFlags = service_flags::UTREEXO_ARCHIVE.into();
+        let services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS | utreexo | archive;
+        let address = selection_test_address(
+            "11.1.0.1",
+            1,
+            AddressState::Tried(AddressMan::time_since_unix()),
+            services,
+        );
+        address_man.push_addresses(&[address]);
+
+        let updated = address_man.mark_services_unreliable(1, archive).unwrap();
+
+        assert!(updated.has(utreexo));
+        assert!(!updated.has(archive));
+        assert!(address_man.peers_by_service[&utreexo].contains(&1));
+        assert!(!address_man.peers_by_service[&archive].contains(&1));
+    }
+
+    #[test]
+    fn test_utreexo_timeout_downgrades_and_reconnect_restores_services() {
+        let mut address_man = AddressMan::new(None, &[ReachableNetworks::IPv4]);
+        let utreexo: ServiceFlags = service_flags::UTREEXO.into();
+        let archive: ServiceFlags = service_flags::UTREEXO_ARCHIVE.into();
+        let services = ServiceFlags::NETWORK_LIMITED | ServiceFlags::WITNESS | utreexo | archive;
+        let address = selection_test_address(
+            "11.1.0.1",
+            1,
+            AddressState::Tried(AddressMan::time_since_unix()),
+            services,
+        );
+        address_man.push_addresses(&[address]);
+
+        let unreliable = utreexo | archive;
+        let updated = address_man.mark_services_unreliable(1, unreliable).unwrap();
+        assert!(!updated.has(utreexo));
+        assert!(!updated.has(archive));
+        assert!(!address_man.peers_by_service[&utreexo].contains(&1));
+        assert!(!address_man.good_peers_by_service[&utreexo].contains(&1));
+        assert!(!address_man.peers_by_service[&archive].contains(&1));
+        assert!(!address_man.good_peers_by_service[&archive].contains(&1));
+        assert!(!matches!(
+            address_man.addresses[&1].state,
+            AddressState::Banned(_)
+        ));
+
+        address_man.update_set_service_flag(1, services);
+        assert!(address_man.addresses[&1].services.has(utreexo));
+        assert!(address_man.addresses[&1].services.has(archive));
+        assert!(address_man.peers_by_service[&utreexo].contains(&1));
+        assert!(address_man.good_peers_by_service[&utreexo].contains(&1));
+        assert!(address_man.peers_by_service[&archive].contains(&1));
+        assert!(address_man.good_peers_by_service[&archive].contains(&1));
     }
 
     #[test]

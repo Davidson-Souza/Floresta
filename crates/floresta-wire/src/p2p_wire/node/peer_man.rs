@@ -626,7 +626,7 @@ where
                     self.address_man
                         .update_set_state(idx, AddressState::Tried(now));
                 }
-                PeerStatus::Awaiting => {
+                PeerStatus::Awaiting | PeerStatus::Unresponsive => {
                     self.address_man
                         .update_set_state(idx, AddressState::Failed(now));
                 }
@@ -747,11 +747,47 @@ where
         }
     }
 
+    fn unreliable_services_for_timeout(&self, request: &InflightRequests) -> ServiceFlags {
+        match request {
+            InflightRequests::UtreexoProof(_) => self.context.utreexo_service(),
+            InflightRequests::UtreexoState(_) => ServiceFlags::from(service_flags::UTREEXO_ARCHIVE),
+            _ => ServiceFlags::NONE,
+        }
+    }
+
+    /// Marks a timed-out peer as failed without assigning banscore.
+    fn mark_peer_unresponsive(&mut self, peer: PeerId, unreliable: ServiceFlags) {
+        let Some((address_id, current_services)) = self
+            .peers
+            .get(&peer)
+            .map(|peer| (peer.address.id, peer.services))
+        else {
+            return;
+        };
+        let updated_services = self
+            .address_man
+            .mark_services_unreliable(address_id, unreliable)
+            .unwrap_or_else(|| {
+                ServiceFlags::from(current_services.to_u64() & !unreliable.to_u64())
+            });
+
+        if let Some(peer_data) = self.peers.get_mut(&peer) {
+            peer_data.state = PeerStatus::Unresponsive;
+            peer_data.services = updated_services;
+        }
+        for (service, peers) in &mut self.peer_by_service {
+            if unreliable.has(*service) {
+                peers.retain(|&candidate| candidate != peer);
+            }
+        }
+    }
+
     /// Checks whether some of our inflight requests have timed out.
     ///
     /// Disconnects unresponsive peers without banning them and retries their requests.
     /// Manual peers keep their connection when requests time out.
-    /// Address timeouts only disconnect feeler peers.
+    /// Address timeouts only disconnect short-lived peers.
+    /// Service-specific timeouts temporarily downgrade the corresponding advertised capability.
     pub(crate) fn check_for_timeout(&mut self) -> Result<(), WireError> {
         let now = Instant::now();
 
@@ -802,6 +838,8 @@ where
                 if !peer_data.kind.is_manual() || matches!(req, InflightRequests::Connect(_)) {
                     let idx = peer_data.address.id;
                     let _ = self.send_to_peer(peer, NodeRequest::Shutdown);
+                    let unreliable = self.unreliable_services_for_timeout(&req);
+                    self.mark_peer_unresponsive(peer, unreliable);
 
                     // Remove the peer before retrying, without waiting for its task to stop.
                     // It cannot be selected again, and the common handler discards late replies.
@@ -811,7 +849,7 @@ where
                 }
             }
 
-            // Increase the banscore and try banning the peer if needed, then re-request
+            // Retry through another eligible peer without increasing banscore.
             if let Err(e) = self.redo_inflight_request(&req) {
                 // CRITICAL: never drop the request, so we retry it later, on the next tick.
                 // Keep the old timestamp so it stays expired.

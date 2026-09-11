@@ -424,6 +424,8 @@ pub enum PeerStatus {
     Awaiting,
     Ready,
     Banned,
+    /// A request timed out. Disconnect without banning and retry this address later.
+    Unresponsive,
 }
 
 impl<T, Chain> UtreexoNode<Chain, T>
