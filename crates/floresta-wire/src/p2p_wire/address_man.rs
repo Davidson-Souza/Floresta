@@ -69,8 +69,11 @@ const COMPACT_FILTERS_WEIGHT: f64 = 0.20;
 /// Probability mass reserved for Utreexo-capable peers.
 const UTREEXO_WEIGHT: f64 = 0.20;
 
+/// Probability mass reserved for Utreexo archive peers.
+const UTREEXO_ARCHIVE_WEIGHT: f64 = 0.20;
+
 /// Probability mass kept for the unconditioned peer distribution.
-const MIXED_PEERS_WEIGHT: f64 = 0.60;
+const MIXED_PEERS_WEIGHT: f64 = 0.40;
 
 /// The minimum amount of addresses we need to have on the [`AddressMan`].
 const MIN_ADDRESSES: usize = 15;
@@ -1050,10 +1053,17 @@ impl AddressMan {
             }
         } else {
             let utreexo = service_flags::UTREEXO.into();
+            let archive = service_flags::UTREEXO_ARCHIVE.into();
             let utreexo_mass: f64 = candidates
                 .iter()
                 .zip(&probabilities)
                 .filter(|(candidate, _)| candidate.services.has(utreexo))
+                .map(|(_, probability)| probability)
+                .sum();
+            let archive_mass: f64 = candidates
+                .iter()
+                .zip(&probabilities)
+                .filter(|(candidate, _)| candidate.services.has(archive))
                 .map(|(_, probability)| probability)
                 .sum();
             let compact_filters_mass: f64 = candidates
@@ -1070,6 +1080,12 @@ impl AddressMan {
                     "No eligible Utreexo address; assigning its reserved probability to the base peer distribution"
                 );
             }
+            if archive_mass == 0.0 {
+                base_weight += UTREEXO_ARCHIVE_WEIGHT;
+                debug!(
+                    "No eligible Utreexo archive address; assigning its reserved probability to the base peer distribution"
+                );
+            }
             if compact_filters_mass == 0.0 {
                 base_weight += COMPACT_FILTERS_WEIGHT;
                 debug!(
@@ -1083,6 +1099,9 @@ impl AddressMan {
 
                 if utreexo_mass > 0.0 && candidate.services.has(utreexo) {
                     *probability += UTREEXO_WEIGHT * base_probability / utreexo_mass;
+                }
+                if archive_mass > 0.0 && candidate.services.has(archive) {
+                    *probability += UTREEXO_ARCHIVE_WEIGHT * base_probability / archive_mass;
                 }
                 if compact_filters_mass > 0.0
                     && candidate.services.has(ServiceFlags::COMPACT_FILTERS)
@@ -1874,9 +1893,11 @@ mod test {
     fn test_selection_reserves_twenty_percent_for_each_service() {
         let mut address_man = AddressMan::new(None, &[]);
         let utreexo: ServiceFlags = service_flags::UTREEXO.into();
+        let archive: ServiceFlags = service_flags::UTREEXO_ARCHIVE.into();
 
         for id in 0..100 {
             let services = match id {
+                97 => archive,
                 98 => ServiceFlags::COMPACT_FILTERS,
                 99 => utreexo,
                 _ => ServiceFlags::NONE,
@@ -1897,6 +1918,11 @@ mod test {
             .filter(|(id, _)| address_man.addresses[id].services.has(utreexo))
             .map(|(_, probability)| probability)
             .sum();
+        let archive_probability: f64 = weights
+            .iter()
+            .filter(|(id, _)| address_man.addresses[id].services.has(archive))
+            .map(|(_, probability)| probability)
+            .sum();
         let compact_filters_probability: f64 = weights
             .iter()
             .filter(|(id, _)| {
@@ -1911,6 +1937,10 @@ mod test {
         assert_probability(
             utreexo_probability,
             UTREEXO_WEIGHT + MIXED_PEERS_WEIGHT / 100.0,
+        );
+        assert_probability(
+            archive_probability,
+            UTREEXO_ARCHIVE_WEIGHT + MIXED_PEERS_WEIGHT / 100.0,
         );
         assert_probability(
             compact_filters_probability,
