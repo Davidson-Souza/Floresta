@@ -601,6 +601,7 @@ where
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        self.address_man.record_connection_task_failure(failure);
         self.address_man
             .update_set_state(address_id, AddressState::Failed(now));
         debug!(
@@ -824,6 +825,18 @@ where
             // Remove it now to avoid retrying it both during disconnection and below.
             self.inflight.remove(&req);
 
+            match req {
+                InflightRequests::GetAddresses(_) => self.address_man.record_getaddr_timeout(),
+                InflightRequests::Connect(_) => self.address_man.record_connection_timeout(),
+                InflightRequests::Headers => self.address_man.record_headers_timeout(),
+                InflightRequests::Blocks(_) => {
+                    self.address_man.record_block_request_timeout();
+                }
+                InflightRequests::GetFilters => {
+                    self.address_man.record_other_request_timeout();
+                }
+                InflightRequests::UtreexoProof(_) | InflightRequests::UtreexoState(_) => {}
+            }
             debug!("Request timed out: {req:?}");
             if let Some(peer_data) = self.peers.get(&peer) {
                 // Do not disconnect peers on missing address replies, except for
@@ -983,6 +996,12 @@ where
     pub(crate) fn save_peers(&self) -> Result<(), WireError> {
         self.address_man
             .dump_peers(&self.datadir)
+            .map_err(WireError::Io)
+    }
+
+    pub(crate) fn save_peer_selection_stats(&self) -> Result<(), WireError> {
+        self.address_man
+            .dump_selection_stats(&self.datadir)
             .map_err(WireError::Io)
     }
 

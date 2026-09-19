@@ -254,6 +254,41 @@ Feelers disconnect after a successful handshake. Address-fetch connections inste
 addresses and disconnect after the reply or timeout. Discovery requests are tracked per peer;
 block-relay-only connections do not request addresses.
 
+## Periodic analysis snapshots
+
+Every node phase writes an aggregate snapshot every five minutes and once more during clean
+shutdown. Snapshots are appended as newline-delimited JSON to:
+
+```text
+<datadir>/peer_selection_stats.jsonl
+```
+
+Each record has a Unix `timestamp`, a `stats_started_at` timestamp identifying the current process
+counter epoch, and `schema_version: 1`. Records are append-only so differences between consecutive
+cumulative counters can be calculated without requiring mutable reporting state.
+
+The snapshot retains:
+
+- address-book occupancy, configured capacity, and state counts by network;
+- address counts by `NeverTried`, `Tried`, `Failed`, `Banned`, `Connected`, in-flight, and eligible
+  state;
+- known, eligible, and connected compact-filter, Utreexo, and dual-service counts;
+- known, eligible, connected, and active network-group counts;
+- connected and active group collisions and largest-group sizes;
+- the current selection distribution's service and state probability masses;
+- address and network-group entropy, effective address/group counts, and maximum single-address
+  probability;
+- probability mass assigned to currently unrepresented groups;
+- cumulative regular, feeler, explicit-service, failed, and fallback selection counts;
+- received, accepted, rejected, duplicate, id-collision, and pruned address counts;
+- selected state, service, and represented-group counts;
+- connection successes, failures, request timeouts, service-claim downgrades, cancellations,
+  rejected-service peers, bans, and disconnections;
+- completed and current connection durations.
+
+Only aggregate values and counters are persisted. Raw peer addresses, address ids, and network
+prefixes are intentionally omitted.
+
 ## Pseudocode
 
 ```text

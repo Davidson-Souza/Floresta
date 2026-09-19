@@ -463,6 +463,11 @@ where
             RunningNode::PEER_DB_DUMP_INTERVAL,
         );
 
+        periodic_job!(
+            self.last_peer_stats_dump => self.save_peer_selection_stats(),
+            RunningNode::PEER_SELECTION_STATS_INTERVAL,
+        );
+
         // Rework our address database
         periodic_job!(
             self.context.last_address_rearrange => self.address_man.rearrange_buckets(),

@@ -45,6 +45,9 @@ pub trait NodeContext {
     /// Save our database of peers every PEER_DB_DUMP_INTERVAL seconds
     const PEER_DB_DUMP_INTERVAL: u64 = 30; // 30 seconds
 
+    /// Persist a peer-selection analysis snapshot every five minutes.
+    const PEER_SELECTION_STATS_INTERVAL: u64 = 5 * 60;
+
     /// Attempt to open a new connection (if needed) every TRY_NEW_CONNECTION seconds
     const TRY_NEW_CONNECTION: u64 = 10; // 10 seconds
 

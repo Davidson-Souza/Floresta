@@ -214,6 +214,11 @@ where
             return LoopControl::Break;
         }
 
+        periodic_job!(
+            self.last_peer_stats_dump => self.save_peer_selection_stats(),
+            SyncNode::PEER_SELECTION_STATS_INTERVAL,
+        );
+
         // Free expired reservations before calculating outbound capacity.
         try_and_log!(self.check_for_timeout());
 

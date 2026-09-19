@@ -9,10 +9,13 @@ use core::net::IpAddr;
 use core::net::Ipv4Addr;
 use core::net::Ipv6Addr;
 use core::net::SocketAddr;
+use core::ops::Deref;
 use core::str::FromStr;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fs::OpenOptions;
 use std::fs::read_to_string;
+use std::io::Write;
 use std::path::Path;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -97,6 +100,8 @@ const MAX_ADDRESSES: usize = 50_000;
 /// A type alias for a list of addresses to send to our peers
 type AddressToSend = Vec<(AddrV2, u64, ServiceFlags, u16)>;
 
+/// Append-only, newline-delimited snapshots used for offline peer-selection analysis.
+pub(crate) const PEER_SELECTION_STATS_FILE: &str = "peer_selection_stats.jsonl";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionFailureKind {
     Timeout,
@@ -131,6 +136,183 @@ struct AddressGroupStats {
     total_health: f64,
     maximum_health: f64,
     selection_weight: f64,
+}
+
+#[derive(Debug, Default)]
+struct SelectionDistribution {
+    weights: Vec<(usize, f64)>,
+    represented_groups: HashSet<AddressGroup>,
+}
+
+impl Deref for SelectionDistribution {
+    type Target = [(usize, f64)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.weights
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AttemptInfo {
+    required_service: ServiceFlags,
+    feeler: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ConnectedInfo {
+    since: u64,
+    attempt: AttemptInfo,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct SelectionCounters {
+    selection_requests: u64,
+    regular_requests: u64,
+    feeler_requests: u64,
+    no_address_available: u64,
+    addresses_received: u64,
+    addresses_removed_retry_limit: u64,
+    addresses_added: u64,
+    addresses_rejected_missing_services: u64,
+    addresses_rejected_unreachable_network: u64,
+    addresses_rejected_unroutable: u64,
+    addresses_rejected_duplicate: u64,
+    address_id_collisions: u64,
+    addresses_pruned: u64,
+    explicit_service_requests: u64,
+    explicit_compact_filter_requests: u64,
+    explicit_utreexo_requests: u64,
+    explicit_utreexo_archive_requests: u64,
+    explicit_service_fallbacks: u64,
+    explicit_compact_filter_fallbacks: u64,
+    explicit_utreexo_fallbacks: u64,
+    explicit_utreexo_archive_fallbacks: u64,
+    selected_never_tried: u64,
+    selected_tried: u64,
+    selected_failed: u64,
+    selected_compact_filters: u64,
+    selected_utreexo: u64,
+    selected_utreexo_archive: u64,
+    selected_both_services: u64,
+    selected_unrepresented_group: u64,
+    selected_represented_group: u64,
+    weighted_probability_sum: f64,
+    weighted_probability_samples: u64,
+    connection_successes: u64,
+    connection_failures: u64,
+    stale_service_claim_expirations: u64,
+    request_timeouts: u64,
+    service_claim_downgrades: u64,
+    utreexo_service_timeouts: u64,
+    utreexo_archive_service_timeouts: u64,
+    bans: u64,
+    disconnections: u64,
+    cancelled_attempts: u64,
+    rejected_service_peers: u64,
+    completed_sessions: u64,
+    connected_seconds: u64,
+    regular_connection_successes: u64,
+    regular_connection_failures: u64,
+    feeler_connection_successes: u64,
+    feeler_connection_failures: u64,
+    utreexo_connection_successes: u64,
+    utreexo_connection_failures: u64,
+    utreexo_archive_connection_successes: u64,
+    utreexo_archive_connection_failures: u64,
+    network_connection_successes: u64,
+    network_connection_failures: u64,
+    immediate_connection_failures: u64,
+    immediate_io_failures: u64,
+    immediate_transport_failures: u64,
+    immediate_other_failures: u64,
+    connection_timeouts: u64,
+    getaddr_timeouts: u64,
+    headers_timeouts: u64,
+    block_request_timeouts: u64,
+    other_request_timeouts: u64,
+    stable_sessions: u64,
+    short_sessions: u64,
+    regular_connected_seconds: u64,
+    feeler_connected_seconds: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct AddressStateStats {
+    total: usize,
+    never_tried: usize,
+    tried: usize,
+    failed: usize,
+    banned: usize,
+    connected: usize,
+    attempting: usize,
+    eligible: usize,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct ServiceStats {
+    total: usize,
+    compact_filters: usize,
+    utreexo: usize,
+    utreexo_archive: usize,
+    both: usize,
+}
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct AddressSourceStats {
+    dns: usize,
+    gossip: usize,
+    manual: usize,
+    persisted: usize,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct DiversityStats {
+    known_groups: usize,
+    eligible_groups: usize,
+    connected_groups: usize,
+    active_groups: usize,
+    connected_collisions: usize,
+    active_collisions: usize,
+    largest_connected_group: usize,
+    largest_active_group: usize,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct DistributionStats {
+    candidate_count: usize,
+    address_entropy_bits: f64,
+    effective_addresses: f64,
+    group_entropy_bits: f64,
+    effective_groups: f64,
+    maximum_address_probability: f64,
+    never_tried_probability: f64,
+    tried_probability: f64,
+    failed_probability: f64,
+    compact_filters_probability: f64,
+    utreexo_probability: f64,
+    utreexo_archive_probability: f64,
+    both_services_probability: f64,
+    unrepresented_group_probability: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PeerSelectionSnapshot {
+    schema_version: u32,
+    timestamp: u64,
+    stats_started_at: u64,
+    addresses: AddressStateStats,
+    known_services: ServiceStats,
+    eligible_services: ServiceStats,
+    connected_services: ServiceStats,
+    verified_services: ServiceStats,
+    eligible_verified_services: ServiceStats,
+    utreexo_claim_sources: AddressSourceStats,
+    diversity: DiversityStats,
+    max_addresses: usize,
+    network_stats: ConnectionStats,
+    distribution: DistributionStats,
+    counters: SelectionCounters,
+    current_connection_seconds: u64,
+    longest_current_connection_seconds: u64,
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Deserialize, Serialize)]
@@ -202,7 +384,7 @@ impl NetworkStats {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 /// Address manager statistics broken down by network.
 ///
 /// Differently from
@@ -626,14 +808,20 @@ pub struct AddressMan {
     /// This works similarly to `good_peers_by_service`. However, we keep all peers here, not only good peers
     peers_by_service: HashMap<ServiceFlags, Vec<usize>>,
 
-    /// Addresses with an in-flight connection attempt.
+    /// Addresses with an in-flight connection attempt and the purpose of that attempt.
     ///
     /// These are excluded from subsequent draws, which makes sequential selection operate
     /// without replacement. Their network groups still count toward the diversity penalty.
-    attempting: HashSet<usize>,
+    attempting: HashMap<usize, AttemptInfo>,
 
-    /// Connection start time by address id, used to measure session reliability.
-    connected_since: HashMap<usize, u64>,
+    /// Cumulative peer-selection and connection-lifecycle counters for this process.
+    selection_counters: SelectionCounters,
+
+    /// Wall-clock start time for the current counter epoch.
+    stats_started_at: u64,
+
+    /// Connection start time and selection purpose by address id.
+    connected_since: HashMap<usize, ConnectedInfo>,
 
     /// The maximum number of entries this address manager can hold
     max_size: usize,
@@ -657,7 +845,9 @@ impl AddressMan {
             good_addresses: Vec::new(),
             good_peers_by_service: HashMap::new(),
             peers_by_service: HashMap::new(),
-            attempting: HashSet::new(),
+            attempting: HashMap::new(),
+            selection_counters: SelectionCounters::default(),
+            stats_started_at: Self::time_since_unix(),
             connected_since: HashMap::new(),
             max_size: max_size.unwrap_or(MAX_ADDRESSES),
             reachable_networks,
@@ -674,25 +864,31 @@ impl AddressMan {
 
     /// Add a new address to our list of known address
     pub fn push_addresses(&mut self, addresses: &[LocalAddress]) {
+        self.selection_counters.addresses_received += addresses.len() as u64;
         for address in addresses {
             let id = address.id;
             // don't add addresses that don't have the minimum required services
             if !address.services.has(ServiceFlags::WITNESS)
                 || !address.services.has(ServiceFlags::NETWORK_LIMITED)
             {
+                self.selection_counters.addresses_rejected_missing_services += 1;
                 continue;
             }
 
             // don't add addresses from networks we can't reach
             if !self.is_net_reachable(address) {
+                self.selection_counters
+                    .addresses_rejected_unreachable_network += 1;
                 continue;
             }
 
             if !address.is_routable() {
+                self.selection_counters.addresses_rejected_unroutable += 1;
                 continue;
             }
 
             if let Some(&existing_id) = self.address_ids.get(&address.address) {
+                self.selection_counters.addresses_rejected_duplicate += 1;
                 if let Some(existing) = self.addresses.get_mut(&existing_id) {
                     if address.last_connected >= existing.last_connected {
                         existing.last_connected = address.last_connected;
@@ -705,6 +901,7 @@ impl AddressMan {
             }
 
             if let std::collections::hash_map::Entry::Vacant(entry) = self.addresses.entry(id) {
+                self.selection_counters.addresses_added += 1;
                 entry.insert(address.clone());
                 self.address_ids.insert(address.address.clone(), id);
                 if address.is_good_address() {
@@ -715,6 +912,8 @@ impl AddressMan {
                 self.push_if_has_service(address, service_flags::UTREEXO_ARCHIVE.into());
                 self.push_if_has_service(address, ServiceFlags::NONE); // this means any peer
                 self.push_if_has_service(address, ServiceFlags::COMPACT_FILTERS);
+            } else {
+                self.selection_counters.address_id_collisions += 1;
             }
         }
 
@@ -760,11 +959,12 @@ impl AddressMan {
             return;
         }
 
+        let mut pruned = 0;
         let mut eviction_candidates: Vec<_> = self
             .addresses
             .iter()
             .filter(|(id, address)| {
-                address.state != AddressState::Connected && !self.attempting.contains(id)
+                address.state != AddressState::Connected && !self.attempting.contains_key(id)
             })
             .map(|(&id, address)| {
                 let state_rank = match address.state {
@@ -781,8 +981,9 @@ impl AddressMan {
         eviction_candidates.sort_by_key(|&(_, state_rank, last_seen)| (state_rank, last_seen));
 
         for (oldest_id, _, _) in eviction_candidates.into_iter().take(excess) {
-            self.remove_address(oldest_id);
+            pruned += u64::from(self.remove_address(oldest_id));
         }
+        self.selection_counters.addresses_pruned += pruned;
     }
 
     fn verified_good_addresses_by_service(&self, service: ServiceFlags) -> usize {
@@ -974,7 +1175,7 @@ impl AddressMan {
         &self,
         required_service: ServiceFlags,
         now: u64,
-    ) -> Vec<(usize, f64)> {
+    ) -> SelectionDistribution {
         let mut candidates = Vec::with_capacity(self.addresses.len());
         let mut groups = HashMap::<AddressGroup, AddressGroupStats>::new();
 
@@ -982,7 +1183,7 @@ impl AddressMan {
             let group = address.address_group();
             let stats = groups.entry(group).or_default();
 
-            if address.state == AddressState::Connected || self.attempting.contains(&id) {
+            if address.state == AddressState::Connected || self.attempting.contains_key(&id) {
                 stats.represented += 1;
                 continue;
             }
@@ -1010,7 +1211,7 @@ impl AddressMan {
         }
 
         if total_group_weight <= 0.0 || !total_group_weight.is_finite() {
-            return Vec::new();
+            return SelectionDistribution::default();
         }
 
         let mut probabilities = Vec::with_capacity(candidates.len());
@@ -1120,11 +1321,19 @@ impl AddressMan {
             }
         }
 
-        candidates
+        let represented_groups = groups
+            .into_iter()
+            .filter_map(|(group, stats)| (stats.represented > 0).then_some(group))
+            .collect();
+        let weights = candidates
             .into_iter()
             .zip(probabilities)
             .map(|(candidate, probability)| (candidate.id, probability))
-            .collect()
+            .collect();
+        SelectionDistribution {
+            weights,
+            represented_groups,
+        }
     }
 
     /// Returns a weighted address for a new connection and reserves it as in-flight.
@@ -1137,32 +1346,291 @@ impl AddressMan {
         required_service: ServiceFlags,
         feeler: bool,
     ) -> Option<(usize, LocalAddress)> {
-        let selected_id = if feeler {
-            self.addresses
+        self.selection_counters.selection_requests += 1;
+        if feeler {
+            self.selection_counters.feeler_requests += 1;
+        } else {
+            self.selection_counters.regular_requests += 1;
+        }
+        if required_service != ServiceFlags::NONE {
+            self.selection_counters.explicit_service_requests += 1;
+            self.selection_counters.explicit_compact_filter_requests +=
+                u64::from(required_service.has(ServiceFlags::COMPACT_FILTERS));
+            self.selection_counters.explicit_utreexo_requests +=
+                u64::from(required_service.has(service_flags::UTREEXO.into()));
+            self.selection_counters.explicit_utreexo_archive_requests +=
+                u64::from(required_service.has(service_flags::UTREEXO_ARCHIVE.into()));
+        }
+
+        let selected = if feeler {
+            let selected_id = self
+                .addresses
                 .iter()
                 .filter(|(id, address)| {
-                    !self.attempting.contains(id) && address.state == AddressState::NeverTried
+                    !self.attempting.contains_key(id) && address.state == AddressState::NeverTried
                 })
                 .map(|(&id, _)| id)
-                .choose(&mut rand::rng())
+                .choose(&mut rand::rng());
+            selected_id.map(|id| {
+                let group = self.addresses[&id].address_group();
+                let represented = self.addresses.iter().any(|(&candidate_id, address)| {
+                    address.address_group() == group
+                        && (address.state == AddressState::Connected
+                            || self.attempting.contains_key(&candidate_id))
+                });
+                (id, None, represented)
+            })
         } else {
             let selection = self.build_selection_weights(required_service, Self::time_since_unix());
-            WeightedIndex::new(selection.iter().map(|(_, weight)| *weight))
+            WeightedIndex::new(selection.weights.iter().map(|(_, weight)| *weight))
                 .ok()
                 .and_then(|distribution| {
                     selection
+                        .weights
                         .get(distribution.sample(&mut rand::rng()))
-                        .map(|&(id, _)| id)
+                        .map(|&(id, probability)| {
+                            let group = self.addresses[&id].address_group();
+                            (
+                                id,
+                                Some(probability),
+                                selection.represented_groups.contains(&group),
+                            )
+                        })
                 })
-        }?;
+        };
+
+        let Some((selected_id, probability, represented_group)) = selected else {
+            self.selection_counters.no_address_available += 1;
+            return None;
+        };
         let address = self.addresses.get(&selected_id)?.clone();
-        self.attempting.insert(selected_id);
+
+        match address.state {
+            AddressState::NeverTried => self.selection_counters.selected_never_tried += 1,
+            AddressState::Tried(_) => self.selection_counters.selected_tried += 1,
+            AddressState::Failed(_) => self.selection_counters.selected_failed += 1,
+            AddressState::Banned(_) | AddressState::Connected => {}
+        }
+        let utreexo = address.services.has(service_flags::UTREEXO.into());
+        let archive = address.services.has(service_flags::UTREEXO_ARCHIVE.into());
+        let compact_filters = address.services.has(ServiceFlags::COMPACT_FILTERS);
+        self.selection_counters.selected_utreexo += u64::from(utreexo);
+        self.selection_counters.selected_utreexo_archive += u64::from(archive);
+        self.selection_counters.selected_compact_filters += u64::from(compact_filters);
+        self.selection_counters.selected_both_services += u64::from(utreexo && compact_filters);
+        if represented_group {
+            self.selection_counters.selected_represented_group += 1;
+        } else {
+            self.selection_counters.selected_unrepresented_group += 1;
+        }
+        if required_service != ServiceFlags::NONE && !address.services.has(required_service) {
+            self.selection_counters.explicit_service_fallbacks += 1;
+            self.selection_counters.explicit_compact_filter_fallbacks +=
+                u64::from(required_service.has(ServiceFlags::COMPACT_FILTERS));
+            self.selection_counters.explicit_utreexo_fallbacks +=
+                u64::from(required_service.has(service_flags::UTREEXO.into()));
+            self.selection_counters.explicit_utreexo_archive_fallbacks +=
+                u64::from(required_service.has(service_flags::UTREEXO_ARCHIVE.into()));
+        }
+        if let Some(probability) = probability {
+            self.selection_counters.weighted_probability_sum += probability;
+            self.selection_counters.weighted_probability_samples += 1;
+        }
+
+        self.attempting.insert(
+            selected_id,
+            AttemptInfo {
+                required_service,
+                feeler,
+            },
+        );
         Some((selected_id, address))
     }
 
     /// Releases a reservation when a connection could not be started.
     pub(crate) fn cancel_connection_attempt(&mut self, id: usize) {
-        self.attempting.remove(&id);
+        if self.attempting.remove(&id).is_some() {
+            self.selection_counters.cancelled_attempts += 1;
+        }
+    }
+
+    fn record_services(stats: &mut ServiceStats, services: ServiceFlags) {
+        let compact_filters = services.has(ServiceFlags::COMPACT_FILTERS);
+        let utreexo = services.has(service_flags::UTREEXO.into());
+        let archive = services.has(service_flags::UTREEXO_ARCHIVE.into());
+        stats.total += 1;
+        stats.compact_filters += usize::from(compact_filters);
+        stats.utreexo += usize::from(utreexo);
+        stats.utreexo_archive += usize::from(archive);
+        stats.both += usize::from(compact_filters && utreexo);
+    }
+
+    fn selection_snapshot(&self, now: u64) -> PeerSelectionSnapshot {
+        let mut addresses = AddressStateStats {
+            total: self.addresses.len(),
+            attempting: self.attempting.len(),
+            ..Default::default()
+        };
+        let mut known_services = ServiceStats::default();
+        let mut eligible_services = ServiceStats::default();
+        let mut connected_services = ServiceStats::default();
+        let mut verified_services = ServiceStats::default();
+        let mut eligible_verified_services = ServiceStats::default();
+        let mut utreexo_claim_sources = AddressSourceStats::default();
+        let mut known_groups = HashSet::new();
+        let mut eligible_groups = HashSet::new();
+        let mut connected_groups = HashMap::<AddressGroup, usize>::new();
+        let mut active_groups = HashMap::<AddressGroup, usize>::new();
+
+        for (&id, address) in &self.addresses {
+            let group = address.address_group();
+            known_groups.insert(group);
+            Self::record_services(&mut known_services, address.services);
+            Self::record_services(&mut verified_services, address.verified_services);
+            if address.services.has(service_flags::UTREEXO.into()) {
+                match address.source {
+                    AddressSource::Dns => utreexo_claim_sources.dns += 1,
+                    AddressSource::Gossip => utreexo_claim_sources.gossip += 1,
+                    AddressSource::Manual => utreexo_claim_sources.manual += 1,
+                    AddressSource::Persisted => utreexo_claim_sources.persisted += 1,
+                }
+            }
+
+            match address.state {
+                AddressState::NeverTried => addresses.never_tried += 1,
+                AddressState::Tried(_) => addresses.tried += 1,
+                AddressState::Failed(_) => addresses.failed += 1,
+                AddressState::Banned(_) => addresses.banned += 1,
+                AddressState::Connected => {
+                    addresses.connected += 1;
+                    Self::record_services(&mut connected_services, address.verified_services);
+                    *connected_groups.entry(group).or_default() += 1;
+                }
+            }
+
+            let attempting = self.attempting.contains_key(&id);
+            if address.state == AddressState::Connected || attempting {
+                *active_groups.entry(group).or_default() += 1;
+            }
+            if !attempting && address.selection_health(now).is_some() {
+                addresses.eligible += 1;
+                eligible_groups.insert(group);
+                Self::record_services(&mut eligible_services, address.services);
+                Self::record_services(&mut eligible_verified_services, address.verified_services);
+            }
+        }
+
+        let connected_collisions = addresses.connected.saturating_sub(connected_groups.len());
+        let active_count = addresses.connected + addresses.attempting;
+        let active_collisions = active_count.saturating_sub(active_groups.len());
+        let diversity = DiversityStats {
+            known_groups: known_groups.len(),
+            eligible_groups: eligible_groups.len(),
+            connected_groups: connected_groups.len(),
+            active_groups: active_groups.len(),
+            connected_collisions,
+            active_collisions,
+            largest_connected_group: connected_groups.values().copied().max().unwrap_or(0),
+            largest_active_group: active_groups.values().copied().max().unwrap_or(0),
+        };
+
+        let selection = self.build_selection_weights(ServiceFlags::NONE, now);
+        let mut distribution = DistributionStats {
+            candidate_count: selection.weights.len(),
+            ..Default::default()
+        };
+        let mut group_probabilities = HashMap::<AddressGroup, f64>::new();
+        for &(id, probability) in &selection.weights {
+            if probability <= 0.0 {
+                continue;
+            }
+            distribution.address_entropy_bits -= probability * probability.log2();
+            distribution.maximum_address_probability =
+                distribution.maximum_address_probability.max(probability);
+
+            let Some(address) = self.addresses.get(&id) else {
+                continue;
+            };
+            match address.state {
+                AddressState::NeverTried => {
+                    distribution.never_tried_probability += probability;
+                }
+                AddressState::Tried(_) => distribution.tried_probability += probability,
+                AddressState::Failed(_) => distribution.failed_probability += probability,
+                AddressState::Banned(_) | AddressState::Connected => {}
+            }
+
+            let compact_filters = address.services.has(ServiceFlags::COMPACT_FILTERS);
+            let utreexo = address.services.has(service_flags::UTREEXO.into());
+            let archive = address.services.has(service_flags::UTREEXO_ARCHIVE.into());
+            if compact_filters {
+                distribution.compact_filters_probability += probability;
+            }
+            if utreexo {
+                distribution.utreexo_probability += probability;
+            }
+            if archive {
+                distribution.utreexo_archive_probability += probability;
+            }
+            if compact_filters && utreexo {
+                distribution.both_services_probability += probability;
+            }
+
+            let group = address.address_group();
+            if !selection.represented_groups.contains(&group) {
+                distribution.unrepresented_group_probability += probability;
+            }
+            *group_probabilities.entry(group).or_default() += probability;
+        }
+
+        for probability in group_probabilities.values().copied() {
+            if probability > 0.0 {
+                distribution.group_entropy_bits -= probability * probability.log2();
+            }
+        }
+        if distribution.candidate_count > 0 {
+            distribution.effective_addresses = distribution.address_entropy_bits.exp2();
+            distribution.effective_groups = distribution.group_entropy_bits.exp2();
+        }
+
+        let mut current_connection_seconds = 0;
+        let mut longest_current_connection_seconds = 0;
+        for connected in self.connected_since.values() {
+            let age = now.saturating_sub(connected.since);
+            current_connection_seconds += age;
+            longest_current_connection_seconds = longest_current_connection_seconds.max(age);
+        }
+
+        PeerSelectionSnapshot {
+            schema_version: 2,
+            timestamp: now,
+            stats_started_at: self.stats_started_at,
+            addresses,
+            known_services,
+            eligible_services,
+            connected_services,
+            verified_services,
+            eligible_verified_services,
+            utreexo_claim_sources,
+            diversity,
+            max_addresses: self.max_size,
+            network_stats: self.get_connection_stats(),
+            distribution,
+            counters: self.selection_counters.clone(),
+            current_connection_seconds,
+            longest_current_connection_seconds,
+        }
+    }
+
+    /// Appends one timestamped peer-selection snapshot as a JSON object.
+    pub(crate) fn dump_selection_stats(&self, datadir: impl AsRef<Path>) -> std::io::Result<()> {
+        let snapshot = self.selection_snapshot(Self::time_since_unix());
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(datadir.as_ref().join(PEER_SELECTION_STATS_FILE))?;
+        serde_json::to_writer(&mut file, &snapshot).map_err(std::io::Error::other)?;
+        file.write_all(b"\n")
     }
 
     pub fn dump_peers(&self, datadir: impl AsRef<Path>) -> std::io::Result<()> {
@@ -1273,26 +1741,135 @@ impl AddressMan {
             }
         }
         for id in expired_claims {
+            self.selection_counters.stale_service_claim_expirations += 1;
             self.update_peer_services_buckets(id);
         }
+    }
+
+    fn record_attempt_outcome(&mut self, attempt: AttemptInfo, success: bool) {
+        let counters = &mut self.selection_counters;
+        if success {
+            counters.connection_successes += 1;
+            if attempt.feeler {
+                counters.feeler_connection_successes += 1;
+            } else {
+                counters.regular_connection_successes += 1;
+            }
+            counters.utreexo_connection_successes +=
+                u64::from(attempt.required_service.has(service_flags::UTREEXO.into()));
+            counters.utreexo_archive_connection_successes += u64::from(
+                attempt
+                    .required_service
+                    .has(service_flags::UTREEXO_ARCHIVE.into()),
+            );
+            counters.network_connection_successes +=
+                u64::from(attempt.required_service.has(ServiceFlags::NETWORK));
+        } else {
+            counters.connection_failures += 1;
+            if attempt.feeler {
+                counters.feeler_connection_failures += 1;
+            } else {
+                counters.regular_connection_failures += 1;
+            }
+            counters.utreexo_connection_failures +=
+                u64::from(attempt.required_service.has(service_flags::UTREEXO.into()));
+            counters.utreexo_archive_connection_failures += u64::from(
+                attempt
+                    .required_service
+                    .has(service_flags::UTREEXO_ARCHIVE.into()),
+            );
+            counters.network_connection_failures +=
+                u64::from(attempt.required_service.has(ServiceFlags::NETWORK));
+        }
+    }
+
+    pub(crate) fn record_connection_task_failure(&mut self, failure: ConnectionFailureKind) {
+        self.selection_counters.immediate_connection_failures += 1;
+        match failure {
+            ConnectionFailureKind::Timeout => self.selection_counters.connection_timeouts += 1,
+            ConnectionFailureKind::Io => self.selection_counters.immediate_io_failures += 1,
+            ConnectionFailureKind::Transport => {
+                self.selection_counters.immediate_transport_failures += 1;
+            }
+            ConnectionFailureKind::Other => self.selection_counters.immediate_other_failures += 1,
+        }
+    }
+    pub(crate) fn record_connection_timeout(&mut self) {
+        self.selection_counters.connection_timeouts += 1;
+    }
+
+    pub(crate) fn record_getaddr_timeout(&mut self) {
+        self.selection_counters.request_timeouts += 1;
+        self.selection_counters.getaddr_timeouts += 1;
+    }
+
+    pub(crate) fn record_headers_timeout(&mut self) {
+        self.selection_counters.request_timeouts += 1;
+        self.selection_counters.headers_timeouts += 1;
+    }
+
+    pub(crate) fn record_block_request_timeout(&mut self) {
+        self.selection_counters.request_timeouts += 1;
+        self.selection_counters.block_request_timeouts += 1;
+    }
+
+    pub(crate) fn record_other_request_timeout(&mut self) {
+        self.selection_counters.request_timeouts += 1;
+        self.selection_counters.other_request_timeouts += 1;
     }
 
     /// Updates the state of an address and records attempt/session quality.
     pub fn update_set_state(&mut self, idx: usize, state: AddressState) -> &mut Self {
         let now = Self::time_since_unix();
-        self.attempting.remove(&idx);
+        let attempt = self.attempting.remove(&idx);
         let previous_state = self.addresses.get(&idx).map(|address| address.state);
 
+        if let Some(attempt) = attempt {
+            match state {
+                AddressState::Connected => self.record_attempt_outcome(attempt, true),
+                AddressState::Failed(_) => self.record_attempt_outcome(attempt, false),
+                _ => {}
+            }
+        }
+
         if let Some(previous_state) = previous_state {
+            if !matches!(previous_state, AddressState::Banned(_))
+                && matches!(state, AddressState::Banned(_))
+            {
+                self.selection_counters.bans += 1;
+            }
+
             if previous_state == AddressState::Connected && state != AddressState::Connected {
-                if let Some(since) = self.connected_since.remove(&idx) {
+                self.selection_counters.disconnections += 1;
+                if let Some(connected) = self.connected_since.remove(&idx) {
+                    let duration = now.saturating_sub(connected.since);
+                    self.selection_counters.completed_sessions += 1;
+                    self.selection_counters.connected_seconds += duration;
+                    self.selection_counters.stable_sessions +=
+                        u64::from(duration >= STABLE_SESSION_SECONDS);
+                    self.selection_counters.short_sessions +=
+                        u64::from(duration < STABLE_SESSION_SECONDS);
+                    if connected.attempt.feeler {
+                        self.selection_counters.feeler_connected_seconds += duration;
+                    } else {
+                        self.selection_counters.regular_connected_seconds += duration;
+                    }
                     if let Some(address) = self.addresses.get_mut(&idx) {
-                        address.last_session_seconds = now.saturating_sub(since);
+                        address.last_session_seconds = duration;
                     }
                 }
             } else if previous_state != AddressState::Connected && state == AddressState::Connected
             {
-                self.connected_since.insert(idx, now);
+                self.connected_since.insert(
+                    idx,
+                    ConnectedInfo {
+                        since: now,
+                        attempt: attempt.unwrap_or(AttemptInfo {
+                            required_service: ServiceFlags::NONE,
+                            feeler: false,
+                        }),
+                    },
+                );
             }
         }
 
@@ -1330,10 +1907,12 @@ impl AddressMan {
             .get(&idx)
             .is_some_and(|address| address.consecutive_failures >= MAX_CONSECUTIVE_FAILURES);
         if retry_limit_reached {
+            self.selection_counters.addresses_removed_retry_limit += 1;
             self.remove_address(idx);
             return self;
         }
         if expired_service_claim {
+            self.selection_counters.stale_service_claim_expirations += 1;
             self.update_peer_services_buckets(idx);
         }
 
@@ -1432,7 +2011,10 @@ impl AddressMan {
             if let Some(address) = &removed_address {
                 self.address_ids.remove(&address.address);
             }
-            self.attempting.remove(&idx);
+            if let Some(attempt) = self.attempting.remove(&idx) {
+                self.record_attempt_outcome(attempt, true);
+                self.selection_counters.rejected_service_peers += 1;
+            }
             self.connected_since.remove(&idx);
             for peers in self.peers_by_service.values_mut() {
                 peers.retain(|&x| x != idx);
@@ -1467,6 +2049,10 @@ impl AddressMan {
         idx: usize,
         unreliable: ServiceFlags,
     ) -> Option<ServiceFlags> {
+        if unreliable != ServiceFlags::NONE {
+            self.selection_counters.request_timeouts += 1;
+            self.selection_counters.other_request_timeouts += 1;
+        }
         let address = self.addresses.get_mut(&idx)?;
         let current = address.services;
         let current_verified = address.verified_services;
@@ -1474,6 +2060,14 @@ impl AddressMan {
         if removed == 0 {
             return Some(current);
         }
+
+        let utreexo = service_flags::UTREEXO.into();
+        let archive = service_flags::UTREEXO_ARCHIVE.into();
+        self.selection_counters.service_claim_downgrades += 1;
+        self.selection_counters.utreexo_service_timeouts +=
+            u64::from(unreliable.has(utreexo) && current_verified.has(utreexo));
+        self.selection_counters.utreexo_archive_service_timeouts +=
+            u64::from(unreliable.has(archive) && current_verified.has(archive));
 
         let updated = ServiceFlags::from(current.to_u64() & !unreliable.to_u64());
         address.services = updated;
@@ -1823,6 +2417,88 @@ mod test {
     }
 
     #[test]
+    fn test_selection_stats_are_timestamped_and_appended() {
+        let datadir = std::env::temp_dir().join(format!(
+            "floresta-peer-selection-stats-{}",
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&datadir).unwrap();
+
+        let now = AddressMan::time_since_unix();
+        let mut address_man = AddressMan::new(None, &[]);
+        address_man.addresses.insert(
+            1,
+            selection_test_address(
+                "11.1.0.1",
+                1,
+                AddressState::Tried(now - 60),
+                ServiceFlags::NONE,
+            ),
+        );
+        address_man.addresses.insert(
+            2,
+            selection_test_address(
+                "11.1.0.2",
+                2,
+                AddressState::Tried(now - 60),
+                ServiceFlags::NONE,
+            ),
+        );
+        address_man.addresses.insert(
+            3,
+            selection_test_address(
+                "12.1.0.1",
+                3,
+                AddressState::Tried(now - 60),
+                service_flags::UTREEXO.into(),
+            ),
+        );
+        address_man.addresses.insert(
+            4,
+            selection_test_address("13.1.0.1", 4, AddressState::NeverTried, ServiceFlags::NONE),
+        );
+        address_man.update_set_state(1, AddressState::Connected);
+        address_man.update_set_state(2, AddressState::Connected);
+
+        let selected = address_man
+            .get_address_to_connect(service_flags::UTREEXO.into(), false)
+            .unwrap()
+            .0;
+        assert_eq!(selected, 3);
+        address_man.update_set_state(selected, AddressState::Connected);
+        address_man.update_set_state(selected, AddressState::Tried(now));
+
+        let snapshot = address_man.selection_snapshot(now);
+        assert_eq!(snapshot.schema_version, 2);
+        assert_eq!(snapshot.addresses.total, 4);
+        assert_eq!(snapshot.addresses.connected, 2);
+        assert_eq!(snapshot.diversity.connected_groups, 1);
+        assert_eq!(snapshot.diversity.connected_collisions, 1);
+        assert_eq!(snapshot.counters.selection_requests, 1);
+        assert_eq!(snapshot.counters.selected_tried, 1);
+        assert_eq!(snapshot.counters.connection_successes, 1);
+        assert_eq!(snapshot.counters.disconnections, 1);
+        assert!(snapshot.distribution.tried_probability > 0.0);
+
+        address_man.dump_selection_stats(&datadir).unwrap();
+        address_man.dump_selection_stats(&datadir).unwrap();
+        let contents = std::fs::read_to_string(datadir.join(PEER_SELECTION_STATS_FILE)).unwrap();
+        let snapshots = contents
+            .lines()
+            .map(|line| serde_json::from_str::<PeerSelectionSnapshot>(line).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.iter().all(|snapshot| snapshot.timestamp > 0));
+        assert!(
+            snapshots
+                .iter()
+                .all(|snapshot| snapshot.counters.selection_requests == 1)
+        );
+
+        std::fs::remove_dir_all(datadir).unwrap();
+    }
+
+    #[test]
     fn test_selection_health_penalizes_and_recovers_failed_addresses() {
         let now = 1_000_000;
         let recent_failure =
@@ -1915,7 +2591,13 @@ mod test {
         );
 
         address_man.addresses.get_mut(&0).unwrap().state = AddressState::NeverTried;
-        address_man.attempting.insert(0);
+        address_man.attempting.insert(
+            0,
+            AttemptInfo {
+                required_service: ServiceFlags::NONE,
+                feeler: false,
+            },
+        );
         let weights = address_man.build_selection_weights(ServiceFlags::NONE, 1_000_000);
         assert_probability(
             probability_for_crowded_group(&address_man, &weights),
@@ -2030,6 +2712,12 @@ mod test {
         }
 
         assert!(!address_man.addresses[&1].services.has(utreexo));
+        assert_eq!(
+            address_man
+                .selection_counters
+                .stale_service_claim_expirations,
+            1
+        );
     }
 
     #[test]
@@ -2053,6 +2741,10 @@ mod test {
                 .peers_by_service
                 .values()
                 .all(|peers| !peers.contains(&1))
+        );
+        assert_eq!(
+            address_man.selection_counters.addresses_removed_retry_limit,
+            1
         );
     }
 
@@ -2631,6 +3323,13 @@ mod test {
         assert!(!updated.has(archive));
         assert!(address_man.peers_by_service[&utreexo].contains(&1));
         assert!(!address_man.peers_by_service[&archive].contains(&1));
+        assert_eq!(address_man.selection_counters.utreexo_service_timeouts, 0);
+        assert_eq!(
+            address_man
+                .selection_counters
+                .utreexo_archive_service_timeouts,
+            1
+        );
     }
 
     #[test]
@@ -2659,6 +3358,15 @@ mod test {
             address_man.addresses[&1].state,
             AddressState::Banned(_)
         ));
+        assert_eq!(address_man.selection_counters.request_timeouts, 1);
+        assert_eq!(address_man.selection_counters.service_claim_downgrades, 1);
+        assert_eq!(address_man.selection_counters.utreexo_service_timeouts, 1);
+        assert_eq!(
+            address_man
+                .selection_counters
+                .utreexo_archive_service_timeouts,
+            1
+        );
 
         address_man.update_set_service_flag(1, services);
         assert!(address_man.addresses[&1].services.has(utreexo));

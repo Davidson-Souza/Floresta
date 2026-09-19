@@ -373,6 +373,7 @@ pub struct NodeCommon<Chain: ChainBackend> {
     pub(crate) last_tip_update: Instant,
     pub(crate) last_connection: Instant,
     pub(crate) last_peer_db_dump: Instant,
+    pub(crate) last_peer_stats_dump: Instant,
     pub(crate) last_block_request: u32,
     pub(crate) last_get_address_request: Instant,
     pub(crate) last_send_addresses: Instant,
@@ -480,6 +481,7 @@ where
                 last_tip_update: Instant::now(),
                 last_connection: Instant::now(),
                 last_peer_db_dump: Instant::now(),
+                last_peer_stats_dump: Instant::now(),
                 last_feeler: Instant::now(),
                 blocks: HashMap::new(),
                 last_get_address_request: Instant::now(),
@@ -505,6 +507,7 @@ where
             try_and_log!(self.send_to_peer(*peer, NodeRequest::Shutdown));
         }
         try_and_log!(self.save_peers());
+        try_and_log!(self.save_peer_selection_stats());
         try_and_log!(self.chain.flush());
     }
 }
