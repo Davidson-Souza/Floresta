@@ -242,7 +242,7 @@ where
         }
 
         try_and_log!(self.process_pending_blocks());
-        if !self.has_utreexo_peers() {
+        if !self.has_service_peers(self.context.utreexo_service()) {
             return LoopControl::Continue;
         }
 

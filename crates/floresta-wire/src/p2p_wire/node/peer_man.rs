@@ -869,7 +869,8 @@ where
     ) -> Result<(), WireError> {
         match req {
             InflightRequests::UtreexoProof(block_hash) => {
-                if !self.has_utreexo_peers() {
+                let required_service = self.context.utreexo_service();
+                if !self.has_service_peers(required_service) {
                     return Ok(());
                 }
 
@@ -885,7 +886,7 @@ where
 
                 let peer = self.send_to_fast_peer(
                     NodeRequest::GetBlockProof((*block_hash, Bitmap::new(), Bitmap::new())),
-                    service_flags::UTREEXO.into(),
+                    required_service,
                 )?;
 
                 self.inflight.insert(
@@ -910,7 +911,7 @@ where
             InflightRequests::UtreexoState(_) => {
                 let peer = self.send_to_fast_peer(
                     NodeRequest::GetUtreexoState((self.chain.get_block_hash(0).unwrap(), 0)),
-                    service_flags::UTREEXO.into(),
+                    service_flags::UTREEXO_ARCHIVE.into(),
                 )?;
                 self.inflight
                     .insert(InflightRequests::UtreexoState(peer), (peer, Instant::now()));
@@ -1029,12 +1030,14 @@ where
         metrics.utreexo_peer_count.set(utreexo_peers as f64);
     }
 
+    pub(crate) fn has_service_peers(&self, service: ServiceFlags) -> bool {
+        self.peer_by_service
+            .get(&service)
+            .is_some_and(|peers| !peers.is_empty())
+    }
+
     pub(crate) fn has_utreexo_peers(&self) -> bool {
-        !self
-            .peer_by_service
-            .get(&service_flags::UTREEXO.into())
-            .unwrap_or(&Vec::new())
-            .is_empty()
+        self.has_service_peers(service_flags::UTREEXO.into())
     }
 
     pub(crate) fn has_compact_filters_peer(&self) -> bool {

@@ -361,12 +361,13 @@ where
         Ok(())
     }
 
-    /// Asks all utreexo peers for proofs of blocks that we have, but haven't received proofs
-    /// for yet, and don't have any GetProofs inflight. This may be caused by a peer disconnecting
-    /// while we didn't have more utreexo peers to redo the request.
+    /// Asks eligible Utreexo peers for proofs of blocks that are still missing proofs.
+    ///
+    /// The required capability depends on the node phase: running nodes use pruned Utreexo
+    /// peers, while initial sync requires archival proof history.
     pub(crate) fn ask_for_missed_proofs(&mut self) -> Result<(), WireError> {
-        // If we have no peers, we can't ask for proofs
-        if !self.has_utreexo_peers() {
+        let required_service = self.context.utreexo_service();
+        if !self.has_service_peers(required_service) {
             return Ok(());
         }
 
@@ -392,7 +393,7 @@ where
         for block_hash in pending_blocks {
             let peer = self.send_to_fast_peer(
                 NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
-                service_flags::UTREEXO.into(),
+                required_service,
             )?;
 
             self.inflight.insert(
