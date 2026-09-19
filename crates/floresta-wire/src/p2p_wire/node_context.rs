@@ -55,8 +55,8 @@ pub trait NodeContext {
     /// Max number of simultaneous inflight requests we allow
     const MAX_INFLIGHT_REQUESTS: usize = 1_000;
 
-    /// Interval at which we open new feeler connections
-    const FEELER_INTERVAL: u64 = 30; // 30 seconds
+    /// Interval at which we open one new feeler connection.
+    const FEELER_INTERVAL: u64 = 2 * 60;
 
     /// Interval at which we rearrange our addresses
     const ADDRESS_REARRANGE_INTERVAL: u64 = 60 * 60; // 1 hour

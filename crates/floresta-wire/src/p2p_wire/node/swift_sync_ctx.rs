@@ -610,6 +610,15 @@ where
                 self.handle_worker_notification(result, block_hash, block_height, hints)?;
                 self.pump_swiftsync(hints)?;
             }
+            NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            } => {
+                self.handle_connection_failed(peer, address_id, kind, failure, &error);
+            }
         }
 
         Ok(())

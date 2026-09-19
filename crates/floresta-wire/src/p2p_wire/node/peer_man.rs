@@ -30,6 +30,7 @@ use super::PeerStatus;
 use super::UtreexoNode;
 use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
+use crate::address_man::ConnectionFailureKind;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::block_proof::Bitmap;
@@ -568,6 +569,33 @@ where
             }
             _ => Ok(Some(msg)),
         }
+    }
+    pub(crate) fn handle_connection_failed(
+        &mut self,
+        peer: PeerId,
+        address_id: usize,
+        kind: ConnectionKind,
+        failure: ConnectionFailureKind,
+        error: &str,
+    ) {
+        if self
+            .inflight
+            .remove(&InflightRequests::Connect(peer))
+            .is_none()
+        {
+            return;
+        }
+
+        self.peers.remove(&peer);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.address_man
+            .update_set_state(address_id, AddressState::Failed(now));
+        debug!(
+            "Connection failed: peer={peer} address_id={address_id} kind={kind:?} failure={failure:?} error={error}"
+        );
     }
 
     pub(crate) fn handle_disconnection(&mut self, peer: u32, idx: usize) -> Result<(), WireError> {

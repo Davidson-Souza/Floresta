@@ -52,6 +52,7 @@ use tracing::info;
 
 use super::UtreexoNodeConfig;
 use super::address_man::AddressMan;
+use super::address_man::ConnectionFailureKind;
 use super::address_man::LocalAddress;
 use super::block_proof::Bitmap;
 use super::error::WireError;
@@ -73,6 +74,13 @@ type WorkerResult = Result<SwiftSyncDelta, BlockchainError>;
 #[derive(Debug)]
 pub enum NodeNotification {
     DnsSeedAddresses(Vec<LocalAddress>),
+    ConnectionFailed {
+        peer: PeerId,
+        address_id: usize,
+        kind: ConnectionKind,
+        failure: ConnectionFailureKind,
+        error: String,
+    },
     FromPeer(u32, PeerMessages, Instant),
     FromUser(UserRequest, oneshot::Sender<NodeResponse>),
     /// Returns the validation result with the delta SwiftSync aggregator and the total unspent

@@ -946,6 +946,15 @@ where
                     NodeNotification::DnsSeedAddresses(addresses) => {
                         self.address_man.push_addresses(&addresses);
                     }
+                    NodeNotification::ConnectionFailed {
+                        peer,
+                        address_id,
+                        kind,
+                        failure,
+                        error,
+                    } => {
+                        self.handle_connection_failed(peer, address_id, kind, failure, &error);
+                    }
 
                     NodeNotification::FromPeer(peer, message, _) => {
                         if let PeerMessages::UtreexoState(state) = message {
@@ -1012,6 +1021,16 @@ where
 
             msg @ NodeNotification::FromWorker { .. } => {
                 error!("Received a notification from the worker thread {msg:?}");
+            }
+
+            NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            } => {
+                self.handle_connection_failed(peer, address_id, kind, failure, &error);
             }
         }
         Ok(())

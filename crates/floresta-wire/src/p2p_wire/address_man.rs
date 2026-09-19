@@ -97,6 +97,14 @@ const MAX_ADDRESSES: usize = 50_000;
 /// A type alias for a list of addresses to send to our peers
 type AddressToSend = Vec<(AddrV2, u64, ServiceFlags, u16)>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionFailureKind {
+    Timeout,
+    Io,
+    Transport,
+    Other,
+}
+
 /// A network group used to keep one overrepresented network from dominating peer selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum AddressGroup {

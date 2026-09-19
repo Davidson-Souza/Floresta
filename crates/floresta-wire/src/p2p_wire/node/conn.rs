@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use core::net::SocketAddr;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -37,6 +38,7 @@ use super::UtreexoNode;
 use crate::TransportProtocol;
 use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
+use crate::address_man::ConnectionFailureKind;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::node_context::NodeContext;
@@ -141,16 +143,53 @@ where
     }
 
     pub(crate) fn open_feeler_connection(&mut self) -> Result<(), WireError> {
-        // No feeler if `--connect` is set
-        if self.has_fixed_peers() {
+        // A single feeler is enough to test a fresh address. Do not stack another one while the
+        // previous feeler is connecting, waiting for addresses, or shutting down.
+        if self.has_fixed_peers()
+            || self
+                .peers
+                .values()
+                .any(|peer| peer.kind == ConnectionKind::Feeler)
+        {
             return Ok(());
         }
 
-        for _ in 0..T::NEW_CONNECTIONS_BATCH_SIZE {
-            self.create_connection(ConnectionKind::Feeler)?;
-        }
+        self.create_connection(ConnectionKind::Feeler)
+    }
 
-        Ok(())
+    fn connection_failure_kind(error: &WireError) -> ConnectionFailureKind {
+        match error {
+            WireError::Io(_) => ConnectionFailureKind::Io,
+            WireError::Transport(_) => ConnectionFailureKind::Transport,
+            _ => ConnectionFailureKind::Other,
+        }
+    }
+
+    fn spawn_connection_task<F>(
+        future: F,
+        node_tx: UnboundedSender<NodeNotification>,
+        peer: u32,
+        address_id: usize,
+        kind: ConnectionKind,
+    ) where
+        F: Future<Output = Result<(), WireError>> + Send + 'static,
+    {
+        spawn(async move {
+            let (failure, error) =
+                match timeout(Duration::from_secs(T::CONNECTION_TIMEOUT), future).await {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => (Self::connection_failure_kind(&error), error.to_string()),
+                    Err(error) => (ConnectionFailureKind::Timeout, error.to_string()),
+                };
+
+            let _ = node_tx.send(NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            });
+        });
     }
 
     /// Creates a new outgoing connection with `address`.
@@ -172,58 +211,53 @@ where
         allow_v1_fallback: bool,
     ) -> Result<(), WireError> {
         let (requests_tx, requests_rx) = unbounded_channel();
-        let peer_count = self.peer_id_count;
+        let peer = self.peer_id_count;
+        let address_id = peer_address.id;
+        let node_tx = self.node_tx.clone();
+        let best_block = self
+            .chain
+            .get_best_block()
+            .expect("infallible in ChainState")
+            .0;
 
         // Record the connection start time before spawning the peer task.
         // Otherwise, a fast handshake could appear to finish before the connection started.
-        self.inflight.insert(
-            InflightRequests::Connect(peer_count),
-            (peer_count, Instant::now()),
-        );
+        self.inflight
+            .insert(InflightRequests::Connect(peer), (peer, Instant::now()));
 
-        if let Some(ref proxy) = self.socks5 {
-            spawn(timeout(
-                Duration::from_secs(10),
-                Self::open_proxy_connection(
-                    proxy.address,
-                    kind,
-                    self.mempool.clone(),
-                    self.network,
-                    self.node_tx.clone(),
-                    peer_address.clone(),
-                    requests_rx,
-                    self.peer_id_count,
-                    self.config.user_agent.clone(),
-                    self.chain
-                        .get_best_block()
-                        .expect("infallible in ChainState")
-                        .0,
-                    allow_v1_fallback,
-                ),
-            ));
+        if let Some(proxy) = &self.socks5 {
+            let future = Self::open_proxy_connection(
+                proxy.address,
+                kind,
+                self.mempool.clone(),
+                self.network,
+                self.node_tx.clone(),
+                peer_address.clone(),
+                requests_rx,
+                peer,
+                self.config.user_agent.clone(),
+                best_block,
+                allow_v1_fallback,
+            );
+            Self::spawn_connection_task(future, node_tx, peer, address_id, kind);
         } else {
-            spawn(timeout(
-                Duration::from_secs(10),
-                Self::open_non_proxy_connection(
-                    kind,
-                    peer_address.clone(),
-                    requests_rx,
-                    self.peer_id_count,
-                    self.mempool.clone(),
-                    self.network,
-                    self.node_tx.clone(),
-                    self.config.user_agent.clone(),
-                    self.chain
-                        .get_best_block()
-                        .expect("infallible in ChainState")
-                        .0,
-                    allow_v1_fallback,
-                ),
-            ));
+            let future = Self::open_non_proxy_connection(
+                kind,
+                peer_address.clone(),
+                requests_rx,
+                peer,
+                self.mempool.clone(),
+                self.network,
+                self.node_tx.clone(),
+                self.config.user_agent.clone(),
+                best_block,
+                allow_v1_fallback,
+            );
+            Self::spawn_connection_task(future, node_tx, peer, address_id, kind);
         }
 
         self.peers.insert(
-            peer_count,
+            peer,
             LocalPeerView {
                 message_times: Ema::with_half_life_50(),
                 address: peer_address,

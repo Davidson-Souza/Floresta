@@ -269,6 +269,15 @@ where
             NodeNotification::DnsSeedAddresses(addresses) => {
                 self.address_man.push_addresses(&addresses);
             }
+            NodeNotification::ConnectionFailed {
+                peer,
+                address_id,
+                kind,
+                failure,
+                error,
+            } => {
+                self.handle_connection_failed(peer, address_id, kind, failure, &error);
+            }
 
             NodeNotification::FromPeer(peer, notification, time) => {
                 self.register_message_time(&notification, peer, time);
