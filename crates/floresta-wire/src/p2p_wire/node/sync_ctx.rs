@@ -106,41 +106,35 @@ where
         self.request_blocks(range_blocks)
     }
 
-    /// This function will periodically check our connections, to ensure that:
-    ///   - we have enough utreexo peers to download proofs from (at least 2)
-    ///   - we have enough peers to download blocks from (at most `MAX_OUTGOING_PEERS`)
-    ///   - we disconnect from peers that are too slow, which could otherwise slow down our IBD
+    /// Periodically maintains two Utreexo proof peers and the regular block peers.
     fn check_connections(&mut self) -> Result<(), WireError> {
-        // With `--connect`, the user pins us to a specific peer set; don't search
-        // for extra utreexo or network peers. `maybe_open_connection` still
-        // reconnects any fixed peer that has dropped.
+        // With `--connect`, the user pins us to a specific peer set; reconnect only those peers.
         if self.has_fixed_peers() {
-            return self.maybe_open_connection(service_flags::UTREEXO.into());
+            return self.maybe_open_connection(service_flags::UTREEXO.into(), usize::MAX);
         }
 
+        let utreexo: ServiceFlags = service_flags::UTREEXO.into();
         let utreexo_peers = self
             .peer_by_service
-            .get(&service_flags::UTREEXO.into())
+            .get(&utreexo)
             .map_or(0, |peers| peers.len());
-
-        // We are looking for at least two utreexo peers to diversify our requests
-        let needs_utreexo = utreexo_peers < 2;
+        let pending_utreexo = self.pending_regular_connections(utreexo);
+        let missing_utreexo = 2usize.saturating_sub(utreexo_peers + pending_utreexo);
+        let needs_utreexo = missing_utreexo > 0;
 
         if self.connected_peers() >= SyncNode::MAX_OUTGOING_PEERS {
-            // If we need more utreexo peers, always disconnect the slowest peer
-            let always_disconnect = needs_utreexo;
-            // Don't disconnect from utreexo peers in any case
-            let protected_services = &[service_flags::UTREEXO.into()];
-
-            self.maybe_disconnect_slowest_peer(protected_services, always_disconnect)?;
+            let protected_services = &[utreexo, ServiceFlags::COMPACT_FILTERS];
+            self.maybe_disconnect_slowest_peer(protected_services, needs_utreexo)?;
         }
 
         if needs_utreexo {
-            info!("Not enough utreexo peers (we have {utreexo_peers}), opening a new connection");
-            self.maybe_open_connection(service_flags::UTREEXO.into())?;
+            info!(
+                "Not enough Utreexo peers (ready={utreexo_peers}, pending={pending_utreexo}), opening {missing_utreexo} connection(s)"
+            );
+            self.maybe_open_connection(utreexo, missing_utreexo)?;
         }
 
-        self.maybe_open_connection(ServiceFlags::NETWORK)
+        self.maybe_open_connection(ServiceFlags::NETWORK, SyncNode::NEW_CONNECTIONS_BATCH_SIZE)
     }
 
     /// Starts the sync node by updating the last block requested and starting the main loop.
@@ -220,6 +214,9 @@ where
             return LoopControl::Break;
         }
 
+        // Free expired reservations before calculating outbound capacity.
+        try_and_log!(self.check_for_timeout());
+
         periodic_job!(
             self.last_connection => self.check_connections(),
             SyncNode::TRY_NEW_CONNECTION,
@@ -232,8 +229,6 @@ where
             SyncNode::FEELER_INTERVAL,
             no_log,
         );
-
-        try_and_log!(self.check_for_timeout());
 
         let assume_stale = Instant::now()
             .duration_since(self.common.last_tip_update)

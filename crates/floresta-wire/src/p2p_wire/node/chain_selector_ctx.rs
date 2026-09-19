@@ -862,9 +862,15 @@ where
             return Ok(LoopControl::Break);
         }
 
+        // Free expired reservations before calculating outbound capacity.
+        try_and_log!(self.check_for_timeout());
+
         // Checks if we need to open a new connection
         periodic_job!(
-            self.last_connection => self.maybe_open_connection(ServiceFlags::NONE),
+            self.last_connection => self.maybe_open_connection(
+                ServiceFlags::NONE,
+                ChainSelector::NEW_CONNECTIONS_BATCH_SIZE,
+            ),
             ChainSelector::TRY_NEW_CONNECTION,
             no_log,
         );
@@ -908,8 +914,6 @@ where
             try_and_log!(self.chain.flush());
             return Ok(LoopControl::Break);
         }
-
-        try_and_log!(self.check_for_timeout());
 
         Ok(LoopControl::Continue)
     }

@@ -513,13 +513,37 @@ where
 
     // === MAINTENANCE ===
 
+    fn occupied_long_lived_slots(&self) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| peer.kind.is_long_lived() && peer.state != PeerStatus::Banned)
+            .count()
+    }
+    pub(crate) fn pending_regular_connections(&self, service: ServiceFlags) -> usize {
+        self.peers
+            .values()
+            .filter(|peer| {
+                peer.state == PeerStatus::Awaiting
+                    && matches!(
+                        peer.kind,
+                        ConnectionKind::OutboundFullRelay(required)
+                            | ConnectionKind::BlockRelayOnly(required) if required.has(service)
+                    )
+            })
+            .count()
+    }
+
     pub(crate) fn maybe_open_connection(
         &mut self,
         required_service: ServiceFlags,
+        max_new_connections: usize,
     ) -> Result<(), WireError> {
-        // try to connect with manually added peers
+        // Try to connect with manually added peers. Awaiting regular connections reserve an
+        // outbound slot just like ready peers, preventing overlapping maintenance batches.
         self.maybe_open_connection_with_added_peers()?;
-        if self.connected_peers() >= T::MAX_OUTGOING_PEERS {
+        let available_slots =
+            T::MAX_OUTGOING_PEERS.saturating_sub(self.occupied_long_lived_slots());
+        if available_slots == 0 {
             return Ok(());
         }
 
@@ -542,8 +566,12 @@ where
         self.maybe_ask_dns_seed_for_addresses();
         self.maybe_use_hardcoded_addresses();
 
-        for _ in 0..T::NEW_CONNECTIONS_BATCH_SIZE {
-            // Ignore the error so we don't break out of the loop
+        let attempts = available_slots
+            .min(T::NEW_CONNECTIONS_BATCH_SIZE)
+            .min(max_new_connections);
+        for _ in 0..attempts {
+            // Keep filling other slots when one service bucket temporarily has no eligible
+            // address. The selector records that condition for diagnostics.
             let _ = self.create_connection(connection_kind);
         }
 

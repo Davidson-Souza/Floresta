@@ -193,14 +193,17 @@ where
 
     fn check_connections(&mut self) -> Result<(), WireError> {
         if self.has_fixed_peers() {
-            return self.maybe_open_connection(ServiceFlags::NETWORK);
+            return self.maybe_open_connection(
+                ServiceFlags::NETWORK,
+                SwiftSync::NEW_CONNECTIONS_BATCH_SIZE,
+            );
         }
 
         if self.connected_peers() >= SwiftSync::MAX_OUTGOING_PEERS {
             self.maybe_disconnect_slowest_peer(&[], false)?;
         }
 
-        self.maybe_open_connection(ServiceFlags::NETWORK)
+        self.maybe_open_connection(ServiceFlags::NETWORK, SwiftSync::NEW_CONNECTIONS_BATCH_SIZE)
     }
 
     /// Starts pending blocks without exceeding the session's worker limit.
