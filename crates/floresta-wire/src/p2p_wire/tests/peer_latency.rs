@@ -143,7 +143,7 @@ mod tests {
             ] {
                 node.peers.get_mut(&0).unwrap().kind = kind;
                 node.inflight
-                    .insert(InflightRequests::GetAddresses, (0, expired));
+                    .insert(InflightRequests::GetAddresses(0), (0, expired));
                 node.check_for_timeout().unwrap();
                 assert!(node.inflight.is_empty());
                 assert_eq!(node.peers[&0].banscore, 0);
@@ -157,7 +157,7 @@ mod tests {
             node.peers.get_mut(&0).unwrap().kind = ConnectionKind::Manual;
             node.peers.get_mut(&1).unwrap().state = PeerStatus::Awaiting;
             node.inflight
-                .insert(InflightRequests::GetAddresses, (0, expired));
+                .insert(InflightRequests::GetAddresses(0), (0, expired));
             node.inflight
                 .insert(InflightRequests::Headers, (0, expired));
             node.check_for_timeout().unwrap();
@@ -197,7 +197,7 @@ mod tests {
             peer.state = PeerStatus::Ready;
             peer.kind = ConnectionKind::AddrFetch;
             node.inflight
-                .insert(InflightRequests::GetAddresses, (1, expired));
+                .insert(InflightRequests::GetAddresses(1), (1, expired));
             node.check_for_timeout().unwrap();
             assert!(!node.peers.contains_key(&1));
             assert!(matches!(

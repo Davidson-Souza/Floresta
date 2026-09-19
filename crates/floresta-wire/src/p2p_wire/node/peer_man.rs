@@ -269,12 +269,22 @@ where
     }
 
     pub(crate) fn ask_for_addresses(&mut self) -> Result<(), WireError> {
-        self.send_to_random_peer_with_predicate(
+        let request_inflight = self
+            .inflight
+            .keys()
+            .any(|request| matches!(request, InflightRequests::GetAddresses(_)));
+        if request_inflight || !self.address_man.needs_address_discovery() {
+            return Ok(());
+        }
+
+        let peer = self.send_to_random_peer_with_predicate(
             NodeRequest::GetAddresses,
             ServiceFlags::NONE,
             |peer| peer.state == PeerStatus::Ready && peer.kind.is_full_relay(),
         )?;
-
+        self.inflight
+            .insert(InflightRequests::GetAddresses(peer), (peer, Instant::now()));
+        self.last_get_address_request = Instant::now();
         Ok(())
     }
 
@@ -337,12 +347,22 @@ where
             return Ok(());
         }
 
-        if version.kind == ConnectionKind::AddrFetch {
-            debug!("Addr-fetch peer {peer} completed handshake; requesting addresses");
+        let request_inflight = self
+            .inflight
+            .keys()
+            .any(|request| matches!(request, InflightRequests::GetAddresses(_)));
+        let should_request_addresses = version.kind == ConnectionKind::AddrFetch
+            || (!request_inflight
+                && version.kind.is_full_relay()
+                && self.address_man.needs_address_discovery());
+        if should_request_addresses {
             self.send_to_peer(peer, NodeRequest::GetAddresses)?;
             self.inflight
-                .insert(InflightRequests::GetAddresses, (peer, Instant::now()));
+                .insert(InflightRequests::GetAddresses(peer), (peer, Instant::now()));
+            self.last_get_address_request = Instant::now();
+        }
 
+        if version.kind == ConnectionKind::AddrFetch {
             return Ok(());
         }
 
@@ -363,16 +383,6 @@ where
                 .insert(InflightRequests::Headers, (peer, Instant::now()));
 
             return Ok(());
-        }
-
-        if !version.kind.is_block_relay_only() {
-            debug!(
-                "Requesting addresses from peer {peer} kind={:?}",
-                version.kind
-            );
-            self.send_to_peer(peer, NodeRequest::GetAddresses)?;
-            self.inflight
-                .insert(InflightRequests::GetAddresses, (peer, Instant::now()));
         }
 
         info!(
@@ -782,7 +792,8 @@ where
             if let Some(peer_data) = self.peers.get(&peer) {
                 // Do not disconnect peers on missing address replies, except for
                 // short-lived connections.
-                if matches!(req, InflightRequests::GetAddresses) && !peer_data.kind.is_short_lived()
+                if matches!(req, InflightRequests::GetAddresses(_))
+                    && !peer_data.kind.is_short_lived()
                 {
                     continue;
                 }
@@ -823,7 +834,7 @@ where
         const ADDRESS_TIME_CUTOFF: Duration = Duration::from_secs(600); // 10 minutes
 
         debug!("Got {} addresses from peer {}", addresses.len(), peer);
-        self.inflight.remove(&InflightRequests::GetAddresses);
+        self.inflight.remove(&InflightRequests::GetAddresses(peer));
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -922,8 +933,8 @@ where
                     .insert(InflightRequests::GetFilters, (peer, Instant::now()));
             }
 
-            InflightRequests::Connect(_) | InflightRequests::GetAddresses => {
-                // We don't need to do anything here
+            InflightRequests::Connect(_) | InflightRequests::GetAddresses(_) => {
+                // Connection attempts and address discovery are not retried as data requests.
             }
         }
 

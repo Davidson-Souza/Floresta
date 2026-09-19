@@ -230,6 +230,10 @@ This implements sequential weighted sampling without replacement.
 
 Feeler connections are intentionally separate. They uniformly select an address that is not banned, connected, or already in flight, without applying service preferences. The selected feeler address is still reserved so another concurrent attempt cannot select it.
 
+Feelers disconnect after a successful handshake. Address-fetch connections instead request
+addresses and disconnect after the reply or timeout. Discovery requests are tracked per peer;
+block-relay-only connections do not request addresses.
+
 ## Pseudocode
 
 ```text

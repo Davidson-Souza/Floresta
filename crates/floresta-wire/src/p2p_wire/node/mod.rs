@@ -176,8 +176,8 @@ pub(crate) enum InflightRequests {
     /// Requests the peer to send us the utreexo proof for a given block
     UtreexoProof(BlockHash),
 
-    /// We've requested addresses from a peer
-    GetAddresses,
+    /// We've requested addresses from a specific peer.
+    GetAddresses(PeerId),
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
