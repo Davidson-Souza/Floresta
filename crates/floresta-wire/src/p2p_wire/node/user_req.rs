@@ -13,6 +13,7 @@ use tracing::warn;
 use super::NodeRequest;
 use super::UtreexoNode;
 use crate::block_proof::Bitmap;
+use crate::block_proof::UtreexoProofMask;
 use crate::node::WitnessMode;
 use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
@@ -64,7 +65,16 @@ where
         user_req: UserRequest,
         responder: oneshot::Sender<NodeResponse>,
     ) {
-        if self.inflight.len() >= RunningNode::MAX_INFLIGHT_REQUESTS {
+        // Sync downloads have their own window. They must not block local RPC replies
+        // or consume the capacity reserved for user-requested network fetches.
+        if matches!(
+            user_req,
+            UserRequest::Block(_)
+                | UserRequest::UtreexoProof(_)
+                | UserRequest::MempoolTransaction(_)
+                | UserRequest::GetCFilterHeaders { .. }
+        ) && self.inflight_user_requests.len() >= RunningNode::MAX_INFLIGHT_REQUESTS
+        {
             return;
         }
 
@@ -96,9 +106,12 @@ where
                 NodeRequest::GetBlock(vec![block_hash], WitnessMode::Full)
             }
 
-            UserRequest::UtreexoProof(block_hash) => {
-                NodeRequest::GetBlockProof((block_hash, Bitmap::default(), Bitmap::default()))
-            }
+            UserRequest::UtreexoProof(block_hash) => NodeRequest::GetBlockProof((
+                block_hash,
+                Bitmap::default(),
+                Bitmap::default(),
+                UtreexoProofMask::request_all(),
+            )),
 
             UserRequest::MempoolTransaction(txid) => NodeRequest::MempoolTransaction(txid),
 

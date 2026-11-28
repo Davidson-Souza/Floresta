@@ -52,7 +52,6 @@ use super::transport::TransportError;
 use super::transport::TransportProtocol;
 use super::transport::WriteTransport;
 use crate::address_man::LocalAddress;
-use crate::block_proof::UtreexoProofMask;
 use crate::node::ConnectionKind;
 use crate::node::MAX_ADDRV2_ADDRESSES;
 use crate::node::WitnessMode;
@@ -477,10 +476,15 @@ impl<T: AsyncWrite + Unpin + Send + Sync> Peer<T> {
                 self.last_ping = Some(Instant::now());
                 self.write(NetworkMessage::Ping(nonce)).await?;
             }
-            NodeRequest::GetBlockProof((block_hash, proof_hashes_bitmap, leaf_index_bitmap)) => {
+            NodeRequest::GetBlockProof((
+                block_hash,
+                proof_hashes_bitmap,
+                leaf_index_bitmap,
+                request_bitmap,
+            )) => {
                 let get_block_proof = GetUtreexoProof {
                     block_hash,
-                    request_bitmap: UtreexoProofMask::request_all(),
+                    request_bitmap,
                     proof_hashes_bitmap,
                     leaf_index_bitmap,
                 };

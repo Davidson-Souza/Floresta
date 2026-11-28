@@ -6,6 +6,7 @@ use core::fmt::Formatter;
 use std::io;
 
 use floresta_chain::BlockchainError;
+use floresta_chain::proof_util::UtreexoLeafError;
 use floresta_common::impl_error_from;
 use floresta_compact_filters::IterableFilterStoreError;
 use tokio::sync::mpsc::error::SendError;
@@ -157,6 +158,12 @@ impl_error_from!(WireError, InvalidAddressError, InvalidAddress);
 impl_error_from!(WireError, SendError<NodeRequest>, ChannelSend);
 impl_error_from!(WireError, serde_json::Error, Serde);
 impl_error_from!(WireError, io::Error, Io);
+
+impl From<UtreexoLeafError> for WireError {
+    fn from(error: UtreexoLeafError) -> Self {
+        Self::Blockchain(error.into())
+    }
+}
 
 impl From<tokio::sync::oneshot::error::RecvError> for WireError {
     fn from(_: tokio::sync::oneshot::error::RecvError) -> Self {

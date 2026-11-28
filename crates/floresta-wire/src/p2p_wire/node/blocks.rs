@@ -25,6 +25,7 @@ use super::NodeRequest;
 use super::UtreexoNode;
 use crate::block_proof::Bitmap;
 use crate::block_proof::UtreexoProof;
+use crate::block_proof::UtreexoProofMask;
 use crate::node::WitnessMode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
@@ -38,17 +39,15 @@ type UtreexoData = (Vec<CompactLeafData>, Proof, PeerId);
 #[derive(Debug)]
 /// A block that is currently being downloaded or pending processing
 ///
-/// To download a block, we first request the block itself, and then we
-/// request the proof and leaf data for it. This struct holds the data
-/// we already have. We may also keep it around, as we may receive blocks
-/// out of order, so while we wait for the previous blocks to finish download,
-/// we keep the blocks that are already downloaded as an [`InflightBlock`].
+/// Blocks and their auxiliary data may arrive in either order. This struct holds
+/// whichever parts have arrived, including complete blocks waiting for an earlier
+/// block to finish downloading or processing.
 pub(crate) struct InflightBlock {
     /// The peer that sent the block.
     pub peer: PeerId,
 
-    /// The block itself.
-    pub block: Arc<Block>,
+    /// The block itself, if it has arrived.
+    pub block: Option<Arc<Block>>,
 
     /// Auxiliary data needed for validating this block. Currently, it includes utreexo
     /// leaf data (previous UTXOs spent in the block), the corresponding accumulator
@@ -73,7 +72,7 @@ impl InflightBlock {
 
         Self {
             peer,
-            block,
+            block: Some(block),
             aux_data,
             processing_since: None,
         }
@@ -120,7 +119,9 @@ where
         let requested_blocks = self
             .inflight
             .keys()
-            .filter(|inflight| matches!(inflight, InflightRequests::Blocks(_)))
+            .filter(|inflight| {
+                matches!(inflight, InflightRequests::Blocks(hash) if !self.blocks.contains_key(hash))
+            })
             .count();
 
         blocks_in_mem + requested_blocks
@@ -131,7 +132,10 @@ where
             let is_inflight = self
                 .inflight
                 .contains_key(&InflightRequests::Blocks(*block));
-            let is_pending = self.blocks.contains_key(block);
+            let is_pending = self
+                .blocks
+                .get(block)
+                .is_some_and(|entry| entry.block.is_some());
 
             !(is_inflight || is_pending)
         };
@@ -151,6 +155,16 @@ where
         }
 
         Ok(())
+    }
+
+    /// Builds a proof request using the auxiliary data required by this sync session.
+    pub(crate) fn block_proof_request(&self, hash: BlockHash) -> NodeRequest {
+        let mask = if self.leaf_data_only {
+            UtreexoProofMask::new().request_leaf_data()
+        } else {
+            UtreexoProofMask::request_all()
+        };
+        NodeRequest::GetBlockProof((hash, Bitmap::new(), Bitmap::new(), mask))
     }
 
     /// Validates the structure of the block using
@@ -312,13 +326,30 @@ where
         let txdata_len = block.txdata.len();
         debug!("Received block {block_hash} from peer {peer}, with {txdata_len} txs");
 
-        self.blocks
-            .insert(block_hash, InflightBlock::new(Arc::new(block), peer));
+        let mut received = InflightBlock::new(Arc::new(block), peer);
+        let pending = self
+            .blocks
+            .entry(block_hash)
+            .or_insert_with(|| InflightBlock {
+                peer,
+                block: None,
+                aux_data: None,
+                processing_since: None,
+            });
+        pending.peer = peer;
+        pending.block = received.block.take();
+        if pending.aux_data.is_none() {
+            pending.aux_data = received.aux_data.take();
+        }
 
-        // We only need auxiliary utreexo data if there are non-coinbase transactions
-        if txdata_len != 1 {
+        // Preserve auxiliary data that arrived first and don't duplicate inflight requests.
+        if pending.aux_data.is_none()
+            && !self
+                .inflight
+                .contains_key(&InflightRequests::UtreexoProof(block_hash))
+        {
             let utreexo_peer = self.send_to_fast_peer(
-                NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
+                self.block_proof_request(block_hash),
                 service_flags::UTREEXO.into(),
             )?;
 
@@ -374,7 +405,7 @@ where
             .blocks
             .iter()
             .filter_map(|(hash, block)| {
-                if block.aux_data.is_some() {
+                if block.aux_data.is_some() || block.processing_since.is_some() {
                     return None;
                 }
 
@@ -391,7 +422,7 @@ where
 
         for block_hash in pending_blocks {
             let peer = self.send_to_fast_peer(
-                NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
+                self.block_proof_request(block_hash),
                 service_flags::UTREEXO.into(),
             )?;
 
@@ -425,8 +456,8 @@ where
                 return Ok(());
             };
 
-            if block.aux_data.is_none() {
-                // If the block doesn't have a proof, we can't process it
+            if block.block.is_none() || block.aux_data.is_none() {
+                // Both the block and its proof must be available before processing.
                 return Ok(());
             }
 
@@ -462,7 +493,7 @@ where
             .remove(&block_hash)
             .ok_or(WireError::BlockNotFound)?;
 
-        let block = inflight.block;
+        let block = inflight.block.ok_or(WireError::BlockNotFound)?;
         let peer = inflight.peer;
         let (leaf_data, proof, utreexo_peer) =
             inflight.aux_data.ok_or(WireError::BlockProofNotFound)?;
@@ -820,6 +851,91 @@ mod tests {
     /// checks, and counts as ready to process when wrapped in an [`InflightBlock`].
     fn dummy_block() -> Arc<Block> {
         Arc::new(synthetic_block(BlockDefect::None))
+    }
+
+    #[test]
+    fn partial_block_pairs_count_once_and_allow_block_retry() {
+        let mut setup = setup_test_with_validation_index(0);
+        let hash = dummy_block().block_hash();
+        setup.node.blocks.insert(
+            hash,
+            InflightBlock {
+                peer: BLOCK_PEER,
+                block: None,
+                aux_data: None,
+                processing_since: None,
+            },
+        );
+        assert_eq!(setup.node.unprocessed_blocks(), 1);
+        setup
+            .node
+            .inflight
+            .insert(InflightRequests::Blocks(hash), (BLOCK_PEER, Instant::now()));
+        assert_eq!(setup.node.unprocessed_blocks(), 1);
+        setup.node.inflight.remove(&InflightRequests::Blocks(hash));
+        setup
+            .node
+            .peers
+            .get_mut(&BLOCK_PEER)
+            .unwrap()
+            .message_times
+            .add(1.0);
+        setup.node.request_blocks(vec![hash]).unwrap();
+        assert!(matches!(
+            setup._peer_rxs[BLOCK_PEER as usize].try_recv().unwrap(),
+            NodeRequest::GetBlock(hashes, _) if hashes == vec![hash]
+        ));
+        assert_eq!(setup.node.unprocessed_blocks(), 1);
+    }
+
+    #[test]
+    fn proof_retries_preserve_session_mask_for_missing_blocks() {
+        for leaf_data_only in [false, true] {
+            let mut setup = setup_test_with_validation_index(0);
+            let hash = dummy_block().block_hash();
+            let services = service_flags::UTREEXO.into();
+            let peer = setup.node.peers.get_mut(&UTREEXO_PEER).unwrap();
+            peer.services = services;
+            peer.message_times.add(1.0);
+            setup
+                .node
+                .peer_by_service
+                .insert(services, vec![UTREEXO_PEER]);
+            setup.node.leaf_data_only = leaf_data_only;
+            setup.node.blocks.insert(
+                hash,
+                InflightBlock {
+                    peer: BLOCK_PEER,
+                    block: None,
+                    aux_data: None,
+                    processing_since: None,
+                },
+            );
+            let expected_mask = if leaf_data_only {
+                UtreexoProofMask::new().request_leaf_data()
+            } else {
+                UtreexoProofMask::request_all()
+            };
+            setup.node.ask_for_missed_proofs().unwrap();
+            assert!(matches!(
+                setup._peer_rxs[UTREEXO_PEER as usize].try_recv().unwrap(),
+                NodeRequest::GetBlockProof((requested, _, _, mask))
+                    if requested == hash && mask == expected_mask
+            ));
+            let request = InflightRequests::UtreexoProof(hash);
+            setup.node.inflight.remove(&request);
+            setup.node.redo_inflight_request(&request).unwrap();
+            assert!(matches!(
+                setup._peer_rxs[UTREEXO_PEER as usize].try_recv().unwrap(),
+                NodeRequest::GetBlockProof((requested, _, _, mask))
+                    if requested == hash && mask == expected_mask
+            ));
+            setup.node.inflight.remove(&request);
+            setup.node.blocks.get_mut(&hash).unwrap().processing_since = Some(Instant::now());
+            setup.node.ask_for_missed_proofs().unwrap();
+            setup.node.redo_inflight_request(&request).unwrap();
+            assert!(setup._peer_rxs[UTREEXO_PEER as usize].try_recv().is_err());
+        }
     }
 
     fn assert_peer_state(node: &MockNode, peer: PeerId, state: PeerStatus) {

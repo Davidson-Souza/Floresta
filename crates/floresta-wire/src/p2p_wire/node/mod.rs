@@ -54,6 +54,7 @@ use super::UtreexoNodeConfig;
 use super::address_man::AddressMan;
 use super::address_man::LocalAddress;
 use super::block_proof::Bitmap;
+use super::block_proof::UtreexoProofMask;
 use super::error::WireError;
 use super::node_context::NodeContext;
 use super::node_handle::NodeResponse;
@@ -129,10 +130,11 @@ pub enum NodeRequest {
     ///
     /// The first bitmap tells which proof hashes do we want, and the second
     /// which leaf data the peer should send us.
+    /// The mask selects which parts of the proof response are needed.
     ///
     /// Proof hashes are the hashes needed to reconstruct the proof, while
     /// leaf data are the actual data of the leaves (i.e., the txouts).
-    GetBlockProof((BlockHash, Bitmap, Bitmap)),
+    GetBlockProof((BlockHash, Bitmap, Bitmap, UtreexoProofMask)),
 
     /// Ask for a Compact Block Filters Header
     GetCFHeaders {
@@ -377,6 +379,7 @@ pub struct NodeCommon<Chain: ChainBackend> {
     pub(crate) network: Network,
     pub(crate) kill_signal: Arc<tokio::sync::RwLock<bool>>,
     pub(crate) witness_mode: WitnessMode,
+    pub(crate) leaf_data_only: bool,
 }
 
 /// The main node that operates while florestad is up.
@@ -480,6 +483,7 @@ where
                 kill_signal,
                 added_peers: Vec::new(),
                 witness_mode: WitnessMode::Full,
+                leaf_data_only: false,
             },
             context: T::default(),
         })

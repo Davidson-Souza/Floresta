@@ -32,7 +32,6 @@ use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
-use crate::block_proof::Bitmap;
 use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
@@ -860,8 +859,11 @@ where
                     return Ok(());
                 }
 
-                if !self.blocks.contains_key(block_hash) {
-                    // If we don't have the block anymore, we can't ask for the proof
+                let Some(block) = self.blocks.get(block_hash) else {
+                    // The block is no longer pending, so its proof is no longer needed.
+                    return Ok(());
+                };
+                if block.aux_data.is_some() || block.processing_since.is_some() {
                     return Ok(());
                 }
 
@@ -871,7 +873,7 @@ where
                 }
 
                 let peer = self.send_to_fast_peer(
-                    NodeRequest::GetBlockProof((*block_hash, Bitmap::new(), Bitmap::new())),
+                    self.block_proof_request(*block_hash),
                     service_flags::UTREEXO.into(),
                 )?;
 

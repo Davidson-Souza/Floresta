@@ -164,16 +164,16 @@ mod tests {
         assert_eq!(node.witness_mode, WitnessMode::Full);
     }
 
-    /// Hints cannot authorize skipping validation beyond the configured AssumeValid block.
+    /// An absent or insufficient AssumeValid boundary must use full SwiftSync validation.
     #[tokio::test]
-    async fn test_swift_sync_ineligible_assume_valid() {
+    async fn test_swift_sync_without_assume_valid_coverage() {
         let headers = mainnet_headers();
         for assume_valid in [
             AssumeValidArg::Disabled,
             // In this test the node doesn't have block 176 nor the hardcoded mainnet hash
             AssumeValidArg::Hardcoded,
             AssumeValidArg::UserInput(headers[NUM_BLOCKS + 1].block_hash()),
-            // We cannot proceed with AV SwiftSync if its stop height is after the AV block
+            // The hints extend beyond this AssumeValid boundary.
             AssumeValidArg::UserInput(headers[NUM_BLOCKS - 1].block_hash()),
         ] {
             let datadir = format!("./tmp-db/{}.swift_sync_node", rand::random::<u32>());
@@ -184,25 +184,29 @@ mod tests {
             )
             .unwrap();
 
-            let args = SetupNodeArgs::new(Vec::new(), false, Network::Bitcoin, datadir, NUM_BLOCKS);
-            let mut node = setup_node_with_assume_valid::<SwiftSync>(args, assume_valid);
-            node.last_block_request = 2;
-            let tip = node.chain.get_best_block().unwrap();
-            let acc = node.chain.get_acc();
-            let ibd = node.chain.ibd_state();
+            let peer = PeerData::new(Vec::new(), read_blocks_txt(), HashMap::new());
+            let args = SetupNodeArgs::new(vec![peer], false, Network::Bitcoin, datadir, NUM_BLOCKS);
+            let node = setup_node_with_assume_valid::<SwiftSync>(args, assume_valid);
+            let chain = node.chain.clone();
 
-            let node = timeout(Duration::from_secs(1), node.run(|_| {}))
+            let node = timeout(Duration::from_secs(30), node.run(|_| {}))
                 .await
                 .unwrap()
                 .unwrap();
 
-            // Fall back to proof sync without entering SwiftSync or changing chainstate
             assert!(!node.was_aborted());
-            assert_eq!(node.chain.get_validation_index().unwrap(), 0);
-            assert_eq!(node.chain.get_best_block().unwrap(), tip);
-            assert_eq!(node.chain.get_acc(), acc);
-            assert_eq!(node.chain.ibd_state(), ibd);
-            assert_eq!(node.last_block_request, 2);
+            assert_eq!(chain.get_validation_index().unwrap(), NUM_BLOCKS as u32);
+            assert_eq!(
+                chain.get_best_block().unwrap(),
+                (NUM_BLOCKS as u32, headers[NUM_BLOCKS].block_hash(),)
+            );
+            assert_eq!(
+                chain.ibd_state(),
+                IBDState::SwiftSync {
+                    processed_blocks: NUM_BLOCKS as u32,
+                    total_blocks: NUM_BLOCKS as u32,
+                }
+            );
             assert_eq!(node.witness_mode, WitnessMode::Full);
         }
     }

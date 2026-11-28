@@ -75,6 +75,7 @@ use tracing::warn;
 
 use crate::address_man::AddressState;
 use crate::block_proof::Bitmap;
+use crate::block_proof::UtreexoProofMask;
 use crate::node::InflightBlock;
 use crate::node::InflightRequests;
 use crate::node::NodeNotification;
@@ -423,7 +424,8 @@ where
             .aux_data
             .expect("Block proof and leaf data should be present");
 
-        let acc1 = self.update_acc(agreed, &inflight_block.block, proof, &leaf_data, fork + 1)?;
+        let block = inflight_block.block.ok_or(WireError::BlockNotFound)?;
+        let acc1 = self.update_acc(agreed, &block, proof, &leaf_data, fork + 1)?;
 
         let peer1_acc = Self::parse_acc(&peer1_acc)?;
         let peer2_acc = Self::parse_acc(&peer2_acc)?;
@@ -487,7 +489,12 @@ where
                     // proof and all leaf data
                     self.send_to_peer(
                         peer,
-                        NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
+                        NodeRequest::GetBlockProof((
+                            block_hash,
+                            Bitmap::new(),
+                            Bitmap::new(),
+                            UtreexoProofMask::request_all(),
+                        )),
                     )?;
                 }
 
@@ -506,7 +513,7 @@ where
 
                     return Ok(InflightBlock {
                         peer,
-                        block: Arc::new(block),
+                        block: Some(Arc::new(block)),
                         aux_data: Some((uproof.leaf_data, proof, peer)),
                         processing_since: None,
                     });
@@ -683,10 +690,11 @@ where
         let (leaf_data, proof, _) = block
             .aux_data
             .expect("Block proof and leaf data should be present");
+        let block = block.block.ok_or(WireError::BlockNotFound)?;
 
         let (del_hashes, inputs) = proof_util::process_proof(
             &leaf_data,
-            &block.block.txdata,
+            &block.txdata,
             fork_height,
             |h| self.chain.get_block_hash(h),
             |h| self.chain.get_mtp_by_height(h),
@@ -695,7 +703,7 @@ where
         let acc = self.find_accumulator_for_block(fork_height, fork).await?;
         let is_valid = self
             .chain
-            .validate_block(&block.block, proof, inputs, del_hashes, acc);
+            .validate_block(&block, proof, inputs, del_hashes, acc);
 
         if is_valid.is_err() {
             let best_block = self.chain.get_best_block()?.1;
@@ -869,8 +877,9 @@ where
 
         if let ChainSelectorState::LookingForForks(start) = self.context.state {
             if start.elapsed().as_secs() > ChainSelector::REQUEST_TIMEOUT {
-                self.context.state = ChainSelectorState::LookingForForks(Instant::now());
-                self.poke_peers()?;
+                self.context.state = ChainSelectorState::Done;
+                //self.context.state = ChainSelectorState::LookingForForks(Instant::now());
+                //self.poke_peers()?;
             }
         }
 

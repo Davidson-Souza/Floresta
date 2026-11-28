@@ -32,8 +32,10 @@ use bitcoin::transaction::Version as TransactionVersion;
 use derive_more::Constructor;
 use floresta_chain::AssumeValidArg;
 use floresta_chain::ChainState;
+use floresta_chain::CompactLeafData;
 use floresta_chain::FlatChainStore;
 use floresta_chain::FlatChainStoreConfig;
+use floresta_chain::ScriptPubKeyKind;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
 use floresta_chain::pruned_utreexo::ChainBackend;
 use floresta_chain::pruned_utreexo::UpdatableChainstate;
@@ -128,6 +130,33 @@ impl SimulatedPeer {
             ))
             .unwrap();
 
+        // SwiftSync fixtures omit headers because the node already has them. Index their
+        // historical transactions once so leaf-only requests can return real prevouts.
+        let fallback_headers = if self.headers.is_empty() {
+            mainnet_headers()
+        } else {
+            Vec::new()
+        };
+        let headers = if self.headers.is_empty() {
+            &fallback_headers
+        } else {
+            &self.headers
+        };
+        let transactions: HashMap<_, _> = headers
+            .iter()
+            .enumerate()
+            .filter_map(|(height, header)| {
+                let hash = header.block_hash();
+                self.blocks.get(&hash).map(|block| (height, hash, block))
+            })
+            .flat_map(|(height, hash, block)| {
+                block
+                    .txdata
+                    .iter()
+                    .map(move |tx| (tx.compute_txid(), (height as u32, hash, tx)))
+            })
+            .collect();
+
         loop {
             let req = self.node_rx.recv().await.unwrap();
             let now = Instant::now();
@@ -166,10 +195,36 @@ impl SimulatedPeer {
                 NodeRequest::Shutdown => {
                     break;
                 }
-                NodeRequest::GetBlockProof((block_hash, _, _)) => {
+                NodeRequest::GetBlockProof((block_hash, _, _, _)) => {
+                    let block = self
+                        .blocks
+                        .get(&block_hash)
+                        .expect("requested fixture block");
+                    let leaf_data = block
+                        .txdata
+                        .iter()
+                        .skip(1)
+                        .flat_map(|tx| tx.input.iter())
+                        .filter_map(|input| {
+                            let (height, source_hash, tx) = transactions
+                                .get(&input.previous_output.txid)
+                                .expect("fixture contains the previous transaction");
+                            if *source_hash == block_hash {
+                                return None;
+                            }
+                            let output = &tx.output[input.previous_output.vout as usize];
+                            Some(CompactLeafData {
+                                header_code: (height << 1) | u32::from(tx.is_coinbase()),
+                                amount: output.value.to_sat(),
+                                spk_ty: ScriptPubKeyKind::Other(
+                                    output.script_pubkey.as_bytes().to_vec().into(),
+                                ),
+                            })
+                        })
+                        .collect();
                     let proof = UtreexoProof {
                         block_hash,
-                        leaf_data: vec![],
+                        leaf_data,
                         targets: vec![],
                         proof_hashes: vec![],
                     };

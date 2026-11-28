@@ -33,6 +33,23 @@ curl -fL https://hints.lab.vinteum.org/bitcoin -o ~/.floresta/bitcoin.hints
 florestad --no-assume-utreexo
 ```
 
+Swift Sync uses the AssumeValid optimization only when the configured AssumeValid
+block is on the best chain and covers the entire hints range. Otherwise, including
+when AssumeValid is disabled, it downloads witness blocks and their undo data
+concurrently. Undo data is requested from Utreexo peers using leaf-only `getuproof`
+messages, without proof hashes or targets.
+
+Full-validation Swift Sync uses the normal transaction checks and Bitcoin Kernel
+script verification. Its aggregate commits to each spent outpoint, amount, creation
+height, coinbase status, and scriptPubKey. Blocks can be validated in any height
+order once both the block and undo data arrive; accumulator additions are applied
+in height order.
+
+Undo data is authenticated by the final aggregate, not by an individual inclusion
+proof. Swift Sync commits its result only after the aggregate and supply checks
+pass. Invalid undo data or a failed final check causes a fallback to ordinary
+Utreexo proof sync without invalidating headers based on unauthenticated undo data.
+
 ## TLS
 
 By default, `florestad` will run an Electrum server without encryption, but you can add TLS encryption to Electrum communication:

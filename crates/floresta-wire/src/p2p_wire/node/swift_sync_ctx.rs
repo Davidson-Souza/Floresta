@@ -18,11 +18,13 @@ use bitcoin::p2p::ServiceFlags;
 use floresta_chain::BlockValidationErrors;
 use floresta_chain::BlockchainError;
 use floresta_chain::ThreadSafeChain;
+use floresta_chain::proof_util;
 use floresta_chain::pruned_utreexo::IBDState;
 use floresta_chain::pruned_utreexo::consensus::Consensus;
 use floresta_chain::pruned_utreexo::consensus::SwiftSyncDelta;
 use floresta_chain::swift_sync_agg::SipHashKeys;
 use floresta_chain::swift_sync_agg::SwiftSyncAgg;
+use floresta_common::service_flags;
 use hintsfile::Hintsfile;
 use rand::Rng;
 use rustreexo::node_hash::BitcoinNodeHash;
@@ -88,8 +90,8 @@ pub struct SwiftSync {
 
     /// Height at which SwiftSync was aborted, if any.
     ///
-    /// We abort when either the hints are found to be invalid or the current chain is invalid (we
-    /// may find an invalid block or, at the end, a violation of the maximum supply limit).
+    /// Invalid hints, block data, or unauthenticated undo data abort the session, as does
+    /// a final aggregate or maximum-supply failure.
     abort_height: Option<u32>,
 }
 
@@ -182,25 +184,46 @@ where
             self.last_block_request += 1;
         }
 
+        let undo_blocks = self.leaf_data_only.then(|| blocks.clone());
         if let Err(e) = self.request_blocks(blocks) {
             // Rollback so we can retry the same heights next time.
             error!("Failed to request blocks: {e:?}");
             self.last_block_request = prev_last_request;
+            return;
         }
-        // If `request_blocks` succeeds, we will keep track of the requests in `self.inflight`,
-        // so even if the remote peer disconnects, we can still re-request them.
+
+        if let Some(blocks) = undo_blocks {
+            // Reserve the pair before either response can arrive. Undo requests must not wait
+            // for the block, and a failed request is retried by ask_for_missed_proofs.
+            for hash in blocks {
+                if let Some(&(peer, _)) = self.inflight.get(&InflightRequests::Blocks(hash)) {
+                    self.blocks.entry(hash).or_insert(InflightBlock {
+                        peer,
+                        block: None,
+                        aux_data: None,
+                        processing_since: None,
+                    });
+                }
+            }
+            try_and_log!(self.ask_for_missed_proofs());
+        }
     }
 
     fn check_connections(&mut self) -> Result<(), WireError> {
+        let services = if self.leaf_data_only && !self.has_utreexo_peers() {
+            service_flags::UTREEXO.into()
+        } else {
+            ServiceFlags::NETWORK
+        };
         if self.has_fixed_peers() {
-            return self.maybe_open_connection(ServiceFlags::NETWORK);
+            return self.maybe_open_connection(services);
         }
 
         if self.connected_peers() >= SwiftSync::MAX_OUTGOING_PEERS {
-            self.maybe_disconnect_slowest_peer(&[], false)?;
+            self.maybe_disconnect_slowest_peer(&[service_flags::UTREEXO.into()], false)?;
         }
 
-        self.maybe_open_connection(ServiceFlags::NETWORK)
+        self.maybe_open_connection(services)
     }
 
     /// Starts pending blocks without exceeding the session's worker limit.
@@ -224,7 +247,11 @@ where
         let to_process: Vec<BlockHash> = self
             .blocks
             .iter()
-            .filter(|(_, b)| b.processing_since.is_none())
+            .filter(|(_, b)| {
+                b.processing_since.is_none()
+                    && b.block.is_some()
+                    && (!self.leaf_data_only || b.aux_data.is_some())
+            })
             .take(free) // We don't exceed `max_workers`
             .map(|(h, _)| *h)
             .collect();
@@ -251,6 +278,7 @@ where
         hints: &mut Hintsfile,
     ) -> Result<(), WireError> {
         debug!("processing block {block_hash}");
+        let leaf_data_only = self.leaf_data_only;
         let entry = self
             .blocks
             .get_mut(&block_hash)
@@ -270,14 +298,62 @@ where
         // Start the processing timer
         entry.processing_since = Some(Instant::now());
 
-        let block = Arc::clone(&entry.block);
+        let block = Arc::clone(entry.block.as_ref().ok_or(WireError::BlockNotFound)?);
+        let leaves = if leaf_data_only {
+            Some(
+                entry
+                    .aux_data
+                    .take()
+                    .ok_or(WireError::BlockProofNotFound)?
+                    .0,
+            )
+        } else {
+            None
+        };
         let consensus = Consensus::from(self.network);
         let salt = Arc::clone(&self.context.salt);
 
+        let undo = if let Some(leaves) = leaves {
+            let prepared = (|| {
+                let inputs = proof_util::process_undo(&leaves, &block.txdata, block_height, |h| {
+                    self.chain.get_mtp_by_height(h).map_err(WireError::from)
+                })?;
+                let cutoff =
+                    consensus.block_lock_time_cutoff(block_height, &block.header, || {
+                        self.chain
+                            .get_mtp_by_height(block_height - 1)
+                            .map_err(WireError::from)
+                    })?;
+                Ok::<_, WireError>((inputs, cutoff))
+            })();
+            match prepared {
+                Ok(undo) => Some(undo),
+                Err(err) => {
+                    // Undo is only authenticated by the final aggregate. Fall back to proof
+                    // sync without marking this header invalid based on peer-supplied data.
+                    self.context.abort_height = Some(block_height);
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+
         let node_sender = self.node_tx.clone();
         tokio::task::spawn_blocking(move || {
-            let result =
-                consensus.process_block_swiftsync(&block, block_height, &unspent_indexes, &salt);
+            let result = match undo {
+                Some((inputs, cutoff)) => consensus.process_block_swiftsync_full(
+                    &block,
+                    block_height,
+                    &unspent_indexes,
+                    &salt,
+                    inputs,
+                    cutoff,
+                ),
+                None => {
+                    consensus.process_block_swiftsync(&block, block_height, &unspent_indexes, &salt)
+                }
+            };
 
             let _ = node_sender.send(NodeNotification::FromWorker {
                 result,
@@ -293,13 +369,13 @@ where
     /// while the stump updater applies their additions in height order. Maintains peer
     /// connections and retries timed-out requests until completion, abort or shutdown.
     ///
-    /// Skips SwiftSync unless the configured AssumeValid block is on the best chain
-    /// and covers the hints' stop height.
+    /// Uses AssumeValid only when it covers the entire hints range. Otherwise downloads
+    /// undo data and witnesses and validates scripts and spent-output consensus rules.
     ///
     /// User block requests are cancelled while SwiftSync runs.
     ///
-    /// After processing all blocks, checks that the final aggregator is zero (i.e., the
-    /// multiset of hinted-as-spent output `OutPoints` matches the input multiset) and that
+    /// After processing all blocks, checks that the aggregate of hinted spent outputs
+    /// matches the inputs, including their metadata in full-validation mode, and that
     /// supply doesn't exceed the maximum cap at the given height.
     ///
     /// # Errors
@@ -324,18 +400,10 @@ where
             return Ok(self);
         }
 
-        // SwiftSync skips spent-coin validation, so the entire range must be covered by AssumeValid
-        let Some(assume_valid_height) = self.chain.get_assume_valid_height()? else {
-            info!("Skipping SwiftSync: no AssumeValid block on the best chain.");
-            return Ok(self);
-        };
-        if hints.stop_height() > assume_valid_height {
-            info!(
-                "Skipping SwiftSync: hints stop at {}, beyond AssumeValid height {assume_valid_height}.",
-                hints.stop_height(),
-            );
-            return Ok(self);
-        }
+        self.leaf_data_only = !self
+            .chain
+            .get_assume_valid_height()?
+            .is_some_and(|height| height >= hints.stop_height());
 
         // Pending user block replies must not consume blocks needed by SwiftSync.
         self.inflight_user_requests
@@ -346,7 +414,11 @@ where
         self.context.max_workers =
             std::thread::available_parallelism().map_or(DEFAULT_WORKERS, |n| n.get());
 
-        self.witness_mode = WitnessMode::Witnessless; // enable witnessless sync
+        self.witness_mode = if self.leaf_data_only {
+            WitnessMode::Full
+        } else {
+            WitnessMode::Witnessless
+        };
         self.context.stop_height = hints.stop_height();
 
         self.last_block_request = 0;
@@ -407,6 +479,7 @@ where
 
         // Ordinary proof sync needs witnesses, including after aborting or stopping SwiftSync.
         self.witness_mode = WitnessMode::Full;
+        self.leaf_data_only = false;
         done_cb(&self.chain);
         Ok(self)
     }
@@ -423,9 +496,9 @@ where
         }
 
         if let Some(invalid_h) = self.context.abort_height {
-            // All our progress is lost since the hints refer to an invalid chain, and we don't
-            // know if the current UTXO set is correct. We need to start from genesis.
-            error!("Aborting SwiftSync: the most PoW chain is invalid at height {invalid_h}");
+            // The UTXO set has not been authenticated. Restart with proofs, whether the
+            // failure came from hints, block data, or peer-supplied undo data.
+            error!("Aborting SwiftSync at height {invalid_h}; retrying with authenticated proofs");
             return Ok(LoopControl::Break);
         }
 
@@ -450,6 +523,9 @@ where
 
         // Re-request blocks that haven't arrived in `SwiftSync::REQUEST_TIMEOUT` seconds
         try_and_log!(self.check_for_timeout());
+        if self.leaf_data_only {
+            try_and_log!(self.ask_for_missed_proofs());
+        }
 
         let assume_stale = Instant::now()
             .duration_since(self.common.last_tip_update)
@@ -556,7 +632,11 @@ where
                 match unhandled {
                     PeerMessages::Block(block) => {
                         let hash = block.block_hash();
-                        if self.blocks.contains_key(&hash) {
+                        if self
+                            .blocks
+                            .get(&hash)
+                            .is_some_and(|entry| entry.block.is_some())
+                        {
                             debug!(
                                 "Received block {hash} from peer {peer}, but we already have it"
                             );
@@ -569,33 +649,47 @@ where
                             return Ok(());
                         };
 
-                        let inflight_block = InflightBlock {
+                        let entry = self.blocks.entry(hash).or_insert(InflightBlock {
                             peer,
-                            block: Arc::new(block),
-                            // Since this is AV-SwiftSync, we don't need proofs nor leaves (UTXOs)
-                            // TODO: once we implement full validation we'll need the spent UTXOs
+                            block: None,
                             aux_data: None,
                             processing_since: None,
-                        };
-                        self.blocks.insert(hash, inflight_block);
+                        });
+                        entry.peer = peer;
+                        entry.block = Some(Arc::new(block));
 
                         self.pump_swiftsync(hints)?;
                         self.refill_block_requests();
                     }
 
                     PeerMessages::Ready(version) => {
-                        try_and_log!(self.handle_peer_ready(peer, version));
+                        self.handle_peer_ready(peer, version)?;
+                        // New peers can satisfy either half of a pending pair immediately,
+                        // rather than waiting for the next maintenance tick.
+                        if self.leaf_data_only {
+                            try_and_log!(self.ask_for_missed_proofs());
+                        }
+                        self.refill_block_requests();
                     }
 
                     PeerMessages::Disconnected(idx) => {
                         try_and_log!(self.handle_disconnection(peer, idx));
                     }
 
-                    PeerMessages::UtreexoProof(_) => {
-                        warn!(
-                            "Utreexo proof received from peer {peer}, but we didn't ask (SwiftSync)"
-                        );
-                        self.increase_banscore(peer, 5)?;
+                    PeerMessages::UtreexoProof(proof) => {
+                        let hash = proof.block_hash;
+                        if !self.leaf_data_only
+                            || !self
+                                .inflight
+                                .contains_key(&InflightRequests::UtreexoProof(hash))
+                        {
+                            warn!("Unrequested undo data for {hash} from peer {peer}");
+                            self.increase_banscore(peer, 5)?;
+                            return Ok(());
+                        }
+                        self.attach_proof(proof, peer)?;
+                        self.pump_swiftsync(hints)?;
+                        self.refill_block_requests();
                     }
 
                     _ => {}
@@ -665,8 +759,22 @@ where
                 self.refill_block_requests();
             }
             Err(e) => {
-                let header = block.block.header;
-                self.handle_invalid_block(e, header, height, block.peer)?;
+                let header = block.block.as_ref().expect("processed block").header;
+                let mutated = matches!(
+                    &e,
+                    BlockchainError::BlockValidation(
+                        BlockValidationErrors::BadMerkleRoot
+                            | BlockValidationErrors::BadWitnessCommitment
+                    )
+                );
+                if self.leaf_data_only && !mutated {
+                    // Even script and amount failures may be caused by forged undo data.
+                    // Proof sync will authenticate it before deciding whether the chain is bad.
+                    error!("SwiftSync validation failed at {height}: {e}");
+                    self.context.abort_height = Some(height);
+                } else {
+                    self.handle_invalid_block(e, header, height, block.peer)?;
+                }
             }
         };
         Ok(())
@@ -763,7 +871,7 @@ where
     ) {
         info!(
             "SwiftSync block: block_hash={block_hash} height={height} tx_count={}",
-            block.block.txdata.len(),
+            block.block.as_ref().expect("processed block").txdata.len(),
         );
 
         // TODO(@davidson) implement a way to index/notify this block
@@ -787,5 +895,215 @@ where
             metrics.block_height.set(height.into());
             metrics.avg_block_processing_time.set(avg);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitcoin::Block;
+    use bitcoin::consensus::deserialize;
+    use bitcoin::consensus::encode::deserialize_hex;
+    use bitcoin::consensus::serialize;
+    use floresta_chain::pruned_utreexo::BlockchainInterface;
+    use floresta_chain::pruned_utreexo::UpdatableChainstate;
+    use floresta_common::Ema;
+    use hintsfile::EliasFano;
+    use hintsfile::HintsfileBuilder;
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::block_proof::UtreexoProof;
+    use crate::node::LocalPeerView;
+    use crate::node::NodeRequest;
+    use crate::node::PeerStatus;
+    use crate::p2p_wire::tests::utils::SetupNodeArgs;
+    use crate::p2p_wire::tests::utils::setup_node;
+    use crate::p2p_wire::transport::TransportProtocol;
+
+    #[tokio::test]
+    async fn full_sync_pairs_either_arrival_order_without_height_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = SetupNodeArgs::new(
+            Vec::new(),
+            false,
+            Network::Bitcoin,
+            dir.path().to_str().unwrap().to_owned(),
+            2,
+        );
+        let mut node = setup_node::<SwiftSync>(args);
+        let (tx, mut requests) = unbounded_channel();
+        let services = ServiceFlags::NETWORK | service_flags::UTREEXO.into();
+        let mut message_times = Ema::with_half_life_50();
+        message_times.add(1.0);
+        node.peers.insert(
+            0,
+            LocalPeerView {
+                message_times,
+                address: "127.0.0.1:8333".parse().unwrap(),
+                services,
+                user_agent: "pair-order-test".into(),
+                height: 2,
+                time_offset: 0,
+                state: PeerStatus::Ready,
+                channel: tx,
+                kind: ConnectionKind::OutboundFullRelay(services),
+                banscore: 0,
+                _last_message: Instant::now(),
+                transport_protocol: TransportProtocol::V2,
+            },
+        );
+        for service in [ServiceFlags::NETWORK, service_flags::UTREEXO.into()] {
+            node.peer_by_service.insert(service, vec![0]);
+        }
+        node.leaf_data_only = true;
+        node.last_block_request = 0;
+        node.context.stop_height = 2;
+        node.context.max_workers = 1;
+        node.context.salt = Arc::new(SipHashKeys::new(1, 2, 3, 4));
+        node.context.stump_updater = Some(StumpUpdater::spawn(Stump::new(), 0, 2));
+
+        let path = dir.path().join("bitcoin.hints");
+        let mut builder = HintsfileBuilder::new(File::create(&path).unwrap())
+            .initialize(2)
+            .unwrap();
+        for _ in 0..2 {
+            builder.append(EliasFano::compress(&[0])).unwrap();
+        }
+        builder.finish().unwrap();
+        let mut hints = Hintsfile::from_reader(&mut File::open(path).unwrap()).unwrap();
+        let blocks: Vec<Block> =
+            include_str!("../../../../floresta-chain/testdata/mainnet_blocks.txt")
+                .lines()
+                .skip(1)
+                .take(2)
+                .map(|hex| deserialize_hex(hex).unwrap())
+                .collect();
+
+        node.refill_block_requests();
+        let mut requested_blocks = Vec::new();
+        let mut requested_undo = HashSet::new();
+        while let Ok(request) = requests.try_recv() {
+            match request {
+                NodeRequest::GetBlock(hashes, WitnessMode::Full) => requested_blocks = hashes,
+                NodeRequest::GetBlockProof((hash, _, _, mask)) => {
+                    assert_eq!(deserialize::<u8>(&serialize(&mask)).unwrap(), 4);
+                    requested_undo.insert(hash);
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        }
+        assert_eq!(
+            requested_blocks,
+            blocks.iter().map(Block::block_hash).collect::<Vec<_>>()
+        );
+        assert_eq!(requested_undo, requested_blocks.iter().copied().collect());
+        assert_eq!(node.unprocessed_blocks(), 2);
+
+        // Process height 2 first, with undo arriving before its block. Height 1 arrives
+        // block-first. Neither half may start validation on its own.
+        for (index, undo_first) in [(1, true), (0, false)] {
+            let block = blocks[index].clone();
+            let hash = block.block_hash();
+            let undo = PeerMessages::UtreexoProof(UtreexoProof {
+                block_hash: hash,
+                leaf_data: Vec::new(),
+                targets: Vec::new(),
+                proof_hashes: Vec::new(),
+            });
+            let block = PeerMessages::Block(block);
+            let (first, second) = if undo_first {
+                (undo, block)
+            } else {
+                (block, undo)
+            };
+            node.handle_message(
+                NodeNotification::FromPeer(0, first, Instant::now()),
+                &mut hints,
+            )
+            .await
+            .unwrap();
+            assert!(node.blocks[&hash].processing_since.is_none());
+            assert_eq!(node.context.processed_blocks, (1 - index) as u32);
+
+            node.handle_message(
+                NodeNotification::FromPeer(0, second, Instant::now()),
+                &mut hints,
+            )
+            .await
+            .unwrap();
+            assert!(node.blocks[&hash].processing_since.is_some());
+            let result = timeout(Duration::from_secs(10), node.node_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(matches!(result, NodeNotification::FromWorker { .. }));
+            node.handle_message(result, &mut hints).await.unwrap();
+            assert_eq!(node.context.processed_blocks, (2 - index) as u32);
+            assert!(!node.blocks.contains_key(&hash));
+        }
+        let stump = timeout(
+            Duration::from_secs(10),
+            &mut node.context.stump_updater.as_mut().unwrap().done,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        node.handle_stop_height_reached(stump).unwrap();
+        assert!(!node.was_aborted());
+        assert_eq!(node.chain.get_validation_index().unwrap(), 2);
+        assert_eq!(node.chain.get_acc().leaves, 2);
+    }
+
+    #[tokio::test]
+    async fn forged_undo_aborts_without_invalidating_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = SetupNodeArgs::new(
+            Vec::new(),
+            false,
+            Network::Bitcoin,
+            dir.path().to_str().unwrap().to_owned(),
+            1,
+        );
+        let mut node = setup_node::<SwiftSync>(args);
+        node.leaf_data_only = true;
+        let block: Block = deserialize_hex(
+            include_str!("../../../../floresta-chain/testdata/mainnet_blocks.txt")
+                .lines()
+                .nth(1)
+                .unwrap(),
+        )
+        .unwrap();
+        let hash = block.block_hash();
+        // A coinbase-only block cannot consume any supplied undo leaf.
+        node.blocks.insert(
+            hash,
+            InflightBlock {
+                peer: 0,
+                block: Some(Arc::new(block)),
+                aux_data: Some((
+                    vec![floresta_chain::CompactLeafData {
+                        header_code: 1,
+                        amount: 0,
+                        spk_ty: floresta_chain::ScriptPubKeyKind::Other(Box::default()),
+                    }],
+                    rustreexo::proof::Proof::default(),
+                    1,
+                )),
+                processing_since: None,
+            },
+        );
+        let mut hints = Hintsfile::from_reader(
+            &mut File::open("./src/p2p_wire/tests/test_data/bitcoin.hints").unwrap(),
+        )
+        .unwrap();
+        assert!(
+            node.start_processing_swiftsync(hash, 1, &mut hints)
+                .is_err()
+        );
+        assert!(node.was_aborted());
+        assert_eq!(node.chain.get_best_block().unwrap(), (1, hash));
+        assert_eq!(node.chain.get_validation_index().unwrap(), 0);
+        assert_eq!(node.chain.get_acc().leaves, 0);
     }
 }
