@@ -1284,11 +1284,11 @@ mod tests {
         let hash = block.block_hash();
 
         let leaf_error = UtreexoLeafError {
-            leaf: CompactLeafData {
+            leaf: Some(CompactLeafData {
                 header_code: 0,
                 amount: 0,
                 spk_ty: ScriptPubKeyKind::Other(vec![].into()),
-            },
+            }),
             txid: Txid::all_zeros(),
             vin: 0,
             kind: LeafErrorKind::EmptyStack,

@@ -90,7 +90,7 @@ pub const UNSPENDABLE_BIP30_UTXO_91812: [u8; 32] = [
 
 #[derive(Debug)]
 /// Aggregator delta, supply contribution and Utreexo addition leaf hashes returned by
-/// [`Consensus::process_block_swiftsync`].
+/// [`Consensus::process_block_swiftsync`] or [`Consensus::process_block_swiftsync_full`].
 ///
 /// `unspent_amount` includes both hinted unspent outputs and unspendable outputs.
 pub struct SwiftSyncDelta {
@@ -173,7 +173,7 @@ impl Consensus {
     ///
     /// Before CSV/BIP113 activation this is the block header time. After activation
     /// it is the previous block's Median Time Past (MTP).
-    pub(crate) fn block_lock_time_cutoff<E>(
+    pub fn block_lock_time_cutoff<E>(
         &self,
         height: u32,
         header: &BlockHeader,
@@ -778,6 +778,120 @@ impl Consensus {
         })
     }
 
+    /// Validates a SwiftSync block, including scripts, using leaf-only undo data.
+    ///
+    /// Unlike the AssumeValid path, the aggregate commits to every spent output's amount,
+    /// creation height, coinbase flag and scriptPubKey as well as its outpoint. Same-block
+    /// inputs use the actual creating transaction, never peer-provided undo metadata.
+    /// `inputs` is consumed by ordinary block transaction validation without cloning it.
+    ///
+    /// Undo data is not authenticated until the session aggregate cancels. An error here
+    /// therefore must abort SwiftSync, not invalidate the block's chain headers.
+    pub fn process_block_swiftsync_full(
+        &self,
+        block: &Block,
+        height: u32,
+        unspent_indexes: &HashSet<u32>,
+        salt: &SipHashKeys,
+        mut inputs: HashMap<OutPoint, UtxoData>,
+        lock_time_cutoff: LockTimeCutoff,
+    ) -> Result<SwiftSyncDelta, BlockchainError> {
+        let txids = self.check_block(block, height)?;
+        let transactions: HashMap<_, _> = txids
+            .iter()
+            .copied()
+            .zip(block.txdata.iter().enumerate())
+            .collect();
+        let mut agg = SwiftSyncAgg::zero();
+        let mut unspent_amount = Amount::ZERO;
+        let mut output_index = 0;
+
+        // Do not let supplied undo data make an intra-block output available prematurely.
+        inputs.retain(|outpoint, _| {
+            !transactions
+                .get(&outpoint.txid)
+                .is_some_and(|(_, tx)| (outpoint.vout as usize) < tx.output.len())
+        });
+        for (n, (tx, txid)) in block.txdata.iter().zip(&txids).enumerate() {
+            if n != 0 {
+                for input in &tx.input {
+                    let outpoint = input.previous_output;
+                    if let Some((creator_index, output)) =
+                        transactions.get(&outpoint.txid).and_then(|(index, tx)| {
+                            tx.output
+                                .get(outpoint.vout as usize)
+                                .map(|output| (*index, output))
+                        })
+                    {
+                        agg.remove_utxo(salt, &outpoint, output, height, creator_index == 0);
+                    } else {
+                        let utxo = inputs
+                            .get(&outpoint)
+                            .ok_or_else(|| tx_err!(|| *txid, UtxoNotFound, outpoint))?;
+                        agg.remove_utxo(
+                            salt,
+                            &outpoint,
+                            &utxo.txout,
+                            utxo.creation_height,
+                            utxo.is_coinbase,
+                        );
+                    }
+                }
+            } else if block.is_bip30_unspendable(height) {
+                continue;
+            }
+
+            let mut output_midstate = None;
+            let header_code = (height << 1) | u32::from(n == 0);
+            for (vout, output) in tx.output.iter().enumerate() {
+                if Self::is_unspendable(&output.script_pubkey) {
+                    unspent_amount = unspent_amount
+                        .checked_add(output.value)
+                        .unwrap_or(Amount::MAX);
+                    continue;
+                }
+                if unspent_indexes.contains(&output_index) {
+                    unspent_amount = unspent_amount
+                        .checked_add(output.value)
+                        .unwrap_or(Amount::MAX);
+                } else {
+                    let midstate = output_midstate
+                        .get_or_insert_with(|| TxidHashMidstate::new(salt, txid.as_byte_array()));
+                    agg.add_utxo_with_vout(midstate.clone(), vout as u32, output, header_code);
+                }
+                output_index += 1;
+            }
+        }
+
+        #[cfg(feature = "bitcoinkernel")]
+        let flags = self
+            .parameters
+            .get_validation_flags(height, block.block_hash());
+        #[cfg(not(feature = "bitcoinkernel"))]
+        let flags = self.parameters.get_sigop_flags(block.block_hash());
+        Self::verify_block_transactions(
+            height,
+            lock_time_cutoff,
+            inputs,
+            &block.txdata,
+            self.get_subsidy(height),
+            true,
+            flags,
+        )?;
+        let utreexo_adds = udata::proof_util::get_block_adds_from_hints(
+            block,
+            &txids,
+            height,
+            block.block_hash(),
+            unspent_indexes,
+        );
+        Ok(SwiftSyncDelta {
+            aggregator_delta: agg,
+            unspent_amount,
+            utreexo_adds,
+        })
+    }
+
     /// Removes and returns the UTXO spent by `input`.
     ///
     /// Removing inputs here is consensus-critical: a later transaction in the same block must not
@@ -963,12 +1077,13 @@ impl Consensus {
     }
 }
 
-/// An order-independent 128-bit SwiftSync aggregator over `OutPoint`s.
+/// An order-independent 128-bit SwiftSync aggregator over outpoints or full UTXO commitments.
 pub mod swift_sync_agg {
     use core::ops::Add;
     use core::ops::AddAssign;
 
     use bitcoin::OutPoint;
+    use bitcoin::TxOut;
     use bitcoin::hashes::Hash;
     use bitcoin::hashes::HashEngine;
     use bitcoin::hashes::siphash24;
@@ -1026,6 +1141,22 @@ pub mod swift_sync_agg {
 
             (a, b)
         }
+
+        fn finalize_with_utxo(mut self, vout: u32, txout: &TxOut, header_code: u32) -> (u64, u64) {
+            let vout = vout.to_le_bytes();
+            let amount = txout.value.to_sat().to_le_bytes();
+            let header_code = header_code.to_le_bytes();
+            for engine in [&mut self.base0, &mut self.base1] {
+                engine.input(&vout);
+                engine.input(&amount);
+                engine.input(&header_code);
+                engine.input(txout.script_pubkey.as_bytes());
+            }
+            (
+                siphash24::Hash::from_engine_to_u64(self.base0),
+                siphash24::Hash::from_engine_to_u64(self.base1),
+            )
+        }
     }
 
     #[derive(Clone, Copy, Debug, Default)]
@@ -1035,6 +1166,8 @@ pub mod swift_sync_agg {
     /// `SipHash24` instances. Each instance uses its own independent 128-bit key (together,
     /// a 32-byte secret), which must be uniformly random to avoid adversarially chosen
     /// collisions.
+    /// Full-validation methods extend this preimage with the encoded height/coinbase
+    /// flag, amount and scriptPubKey bytes, authenticating the spent-output metadata.
     ///
     /// The two resulting `u64` values are accumulated into the two 64-bit limbs using
     /// wrapping add/sub. If the same multiset of outpoints is added and removed under the
@@ -1042,6 +1175,12 @@ pub mod swift_sync_agg {
     ///
     /// The 32-byte [`SipHashKeys`] **must remain constant for the entire session**.
     /// Changing it breaks cancellation.
+    ///
+    /// Full validation uses [`Self::add_utxo`] and [`Self::remove_utxo`] instead, committing
+    /// to `txid || vout_le || amount_le || header_code_le || scriptPubKey`, where
+    /// `header_code = (creation_height << 1) | is_coinbase`. The script is the final,
+    /// variable-length field, so this encoding is unambiguous without allocating a buffer.
+    /// Outpoint-only and full commitments must never be mixed within a session.
     ///
     /// # Example
     /// ```
@@ -1095,6 +1234,67 @@ pub mod swift_sync_agg {
             let hash = Self::hash_outpoint(salt, outpoint);
 
             *self = self.wrapping_sub(hash);
+        }
+
+        /// Adds an output with its consensus metadata for full-validation SwiftSync.
+        pub fn add_utxo(
+            &mut self,
+            salt: &SipHashKeys,
+            outpoint: &OutPoint,
+            txout: &TxOut,
+            creation_height: u32,
+            is_coinbase: bool,
+        ) {
+            *self = self.wrapping_add(Self::hash_utxo(
+                salt,
+                outpoint,
+                txout,
+                creation_height,
+                is_coinbase,
+            ));
+        }
+
+        /// Adds a full output commitment while reusing its transaction's hashed prefix.
+        pub(super) fn add_utxo_with_vout(
+            &mut self,
+            hasher: TxidHashMidstate,
+            vout: u32,
+            txout: &TxOut,
+            header_code: u32,
+        ) {
+            *self = self.wrapping_add(hasher.finalize_with_utxo(vout, txout, header_code));
+        }
+
+        /// Removes an output with its consensus metadata for full-validation SwiftSync.
+        pub fn remove_utxo(
+            &mut self,
+            salt: &SipHashKeys,
+            outpoint: &OutPoint,
+            txout: &TxOut,
+            creation_height: u32,
+            is_coinbase: bool,
+        ) {
+            *self = self.wrapping_sub(Self::hash_utxo(
+                salt,
+                outpoint,
+                txout,
+                creation_height,
+                is_coinbase,
+            ));
+        }
+
+        fn hash_utxo(
+            keys: &SipHashKeys,
+            outpoint: &OutPoint,
+            txout: &TxOut,
+            creation_height: u32,
+            is_coinbase: bool,
+        ) -> (u64, u64) {
+            TxidHashMidstate::new(keys, outpoint.txid.as_byte_array()).finalize_with_utxo(
+                outpoint.vout,
+                txout,
+                (creation_height << 1) | u32::from(is_coinbase),
+            )
         }
 
         /// Hashes the given `OutPoint` to a pair of `u64` values.
@@ -2467,6 +2667,181 @@ mod tests {
     }
 
     #[test]
+    fn swift_sync_full_real_spend_authenticates_all_undo_fields() {
+        let consensus = Consensus::from(Network::Bitcoin);
+        let blocks = read_blocks_txt();
+        let salt = SipHashKeys::new(1, 2, 3, 4);
+        let created = &blocks[9].txdata[0];
+        let outpoint = OutPoint::new(created.compute_txid(), 0);
+        let creation = consensus
+            .process_block_swiftsync_full(
+                &blocks[9],
+                9,
+                &HashSet::new(),
+                &salt,
+                HashMap::new(),
+                LockTimeCutoff::HeaderTime(blocks[9].header.time),
+            )
+            .unwrap();
+        let unspent = HashSet::from([0, 1, 2]);
+
+        // Each corrupted field still passes this block's local transaction checks.
+        // Authentication comes from cancellation against the actual creating output.
+        for corruption in 0..5 {
+            let mut utxo = UtxoData {
+                txout: created.output[0].clone(),
+                creation_height: 9,
+                creation_time: 0,
+                is_coinbase: true,
+            };
+            match corruption {
+                0 => {}
+                1 => utxo.txout.value += Amount::ONE_SAT,
+                2 => utxo.creation_height = 8,
+                3 => utxo.is_coinbase = false,
+                4 => utxo.txout.script_pubkey = true_script(),
+                _ => unreachable!(),
+            }
+            let spent = consensus
+                .process_block_swiftsync_full(
+                    &blocks[170],
+                    170,
+                    &unspent,
+                    &salt,
+                    HashMap::from([(outpoint, utxo)]),
+                    LockTimeCutoff::HeaderTime(blocks[170].header.time),
+                )
+                .unwrap();
+            assert_eq!(
+                (creation.aggregator_delta + spent.aggregator_delta).is_zero(),
+                corruption == 0,
+                "undo field corruption {corruption} must not cancel",
+            );
+            let assumed = consensus
+                .process_block_swiftsync(&blocks[170], 170, &unspent, &salt)
+                .unwrap();
+            assert_eq!(spent.unspent_amount, assumed.unspent_amount);
+            assert_eq!(spent.utreexo_adds, assumed.utreexo_adds);
+        }
+    }
+
+    fn full_same_block_fixture() -> (Block, HashMap<OutPoint, UtxoData>) {
+        let (mut transactions, mut inputs) = same_block_spend_fixture();
+        for tx in &mut transactions {
+            tx.output[0].script_pubkey = true_script();
+        }
+        transactions[2].input[0].previous_output = OutPoint::new(transactions[1].compute_txid(), 0);
+        for utxo in inputs.values_mut() {
+            utxo.txout.script_pubkey = true_script();
+        }
+        let mut block = genesis_block(Network::Bitcoin);
+        block.txdata = transactions;
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        (block, inputs)
+    }
+
+    #[test]
+    fn swift_sync_full_same_block_spends_cancel_actual_outputs() {
+        let consensus = Consensus::from(Network::Bitcoin);
+        let salt = SipHashKeys::new(11, 22, 33, 44);
+        let (block, mut inputs) = full_same_block_fixture();
+        let (external, utxo) = inputs.iter().next().unwrap();
+        let mut expected = SwiftSyncAgg::zero();
+        expected.add_utxo(&salt, external, &utxo.txout, 1, false);
+        // A peer-provided same-block entry cannot override the actual output or make
+        // it available before the creating transaction validates.
+        inputs.insert(
+            block.txdata[2].input[0].previous_output,
+            UtxoData {
+                txout: txout!(999, ScriptBuf::new()),
+                creation_height: 1,
+                creation_time: 0,
+                is_coinbase: true,
+            },
+        );
+        let delta = consensus
+            .process_block_swiftsync_full(
+                &block,
+                2,
+                &HashSet::from([0, 2]),
+                &salt,
+                inputs,
+                LockTimeCutoff::HeaderTime(block.header.time),
+            )
+            .unwrap();
+        assert!((expected + delta.aggregator_delta).is_zero());
+        assert_eq!(delta.unspent_amount, Amount::from_sat(150));
+        assert_eq!(delta.utreexo_adds.len(), 2);
+        assert!(
+            delta
+                .utreexo_adds
+                .iter()
+                .all(|hash| matches!(hash, BitcoinNodeHash::Some(_)))
+        );
+    }
+
+    #[test]
+    fn swift_sync_full_rejects_forward_and_duplicate_spends() {
+        let consensus = Consensus::from(Network::Bitcoin);
+        let salt = SipHashKeys::new(11, 22, 33, 44);
+        for forward in [true, false] {
+            let (mut block, inputs) = full_same_block_fixture();
+            if forward {
+                block.txdata.swap(1, 2);
+            } else {
+                let mut duplicate = block.txdata[2].clone();
+                duplicate.output[0].value = Amount::from_sat(99);
+                block.txdata.push(duplicate);
+            }
+            block.header.merkle_root = block.compute_merkle_root().unwrap();
+            let error = consensus
+                .process_block_swiftsync_full(
+                    &block,
+                    2,
+                    &HashSet::new(),
+                    &salt,
+                    inputs,
+                    LockTimeCutoff::HeaderTime(block.header.time),
+                )
+                .unwrap_err();
+            assert!(matches!(
+                error,
+                BlockchainError::TransactionError(TransactionError {
+                    error: BlockValidationErrors::UtxoNotFound(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[cfg(feature = "bitcoinkernel")]
+    #[test]
+    fn swift_sync_full_rejects_invalid_scripts() {
+        let consensus = Consensus::from(Network::Bitcoin);
+        let (block, mut inputs) = full_same_block_fixture();
+        for utxo in inputs.values_mut() {
+            utxo.txout.script_pubkey = ScriptBuf::from_bytes(vec![0]);
+        }
+        let error = consensus
+            .process_block_swiftsync_full(
+                &block,
+                2,
+                &HashSet::new(),
+                &SipHashKeys::new(1, 2, 3, 4),
+                inputs,
+                LockTimeCutoff::HeaderTime(block.header.time),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BlockchainError::TransactionError(TransactionError {
+                error: BlockValidationErrors::ScriptValidationError(_),
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn test_swift_sync_unspent_amount_saturates() {
         let consensus = Consensus::from(Network::Bitcoin);
         let salt = SipHashKeys::default();
@@ -2648,6 +3023,23 @@ mod tests {
         }
 
         assert!(agg.is_zero(), "zero at the end");
+    }
+
+    #[test]
+    fn swift_sync_full_midstate_matches_individual_commitments() {
+        let salt = SipHashKeys::new(1, 2, 3, 4);
+        let txid = Txid::from_byte_array([0x42; 32]);
+        let midstate = TxidHashMidstate::new(&salt, txid.as_byte_array());
+        let mut aggregate = SwiftSyncAgg::zero();
+        for vout in 0..16 {
+            let txout = txout!(
+                u64::from(vout),
+                ScriptBuf::from_bytes(vec![0x51; vout as usize])
+            );
+            aggregate.add_utxo_with_vout(midstate.clone(), vout, &txout, (42 << 1) | 1);
+            aggregate.remove_utxo(&salt, &OutPoint::new(txid, vout), &txout, 42, true);
+            assert!(aggregate.is_zero());
+        }
     }
 
     #[test]

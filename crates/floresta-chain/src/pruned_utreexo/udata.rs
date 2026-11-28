@@ -239,6 +239,15 @@ pub mod proof_util {
         /// The leaf claims the spent UTXO was created by the genesis block (height 0); that can
         /// never happen, as the genesis coinbase is not part of the UTXO set.
         GenesisCreationHeight,
+
+        /// External outputs must have been created strictly before the spending block.
+        InvalidCreationHeight,
+
+        /// There are fewer leaves than external inputs.
+        MissingLeaf,
+
+        /// There are leaves left after all external inputs have been reconstructed.
+        ExtraLeaf,
     }
 
     impl Display for LeafErrorKind {
@@ -250,18 +259,24 @@ pub mod proof_util {
                 Self::GenesisCreationHeight => {
                     write!(f, "Leaf claims creation at the genesis block")
                 }
+                Self::InvalidCreationHeight => {
+                    write!(f, "External leaf was not created before the spending block")
+                }
+                Self::MissingLeaf => write!(f, "Missing leaf for external input"),
+                Self::ExtraLeaf => write!(f, "Unused leaf after reconstructing external inputs"),
             }
         }
     }
 
-    /// Error while reconstructing a leaf's scriptPubKey, returned by `process_proof`.
+    /// Error while reconstructing proof or undo data.
     ///
     /// This error is triggered if the input lacks the hashed data required by the
     /// [ScriptPubKeyKind] (i.e., the public key for P2PKH, the redeem script for P2SH, or the
     /// witness public key and witness script for P2WPKH/P2WSH).
     #[derive(Debug)]
     pub struct UtreexoLeafError {
-        pub leaf: CompactLeafData,
+        /// The offending leaf, or `None` when an external input has no corresponding leaf.
+        pub leaf: Option<CompactLeafData>,
         pub txid: Txid,
         pub vin: usize,
         pub kind: LeafErrorKind,
@@ -509,95 +524,133 @@ pub mod proof_util {
     pub fn process_proof<F, G, E>(
         leaves: &[CompactLeafData],
         txdata: &[Transaction],
-        _height: u32,
-        get_block_hash: F,
+        height: u32,
+        mut get_block_hash: F,
         get_mtp: G,
     ) -> Result<ProcessedProof, E>
     where
-        F: Fn(u32) -> Result<BlockHash, E>,
-        G: Fn(u32) -> Result<u32, E>,
+        F: FnMut(u32) -> Result<BlockHash, E>,
+        G: FnMut(u32) -> Result<u32, E>,
         E: From<UtreexoLeafError>,
     {
-        // Compute transaction IDs once, then use output counts to distinguish same-block spends
-        // from inputs that require proof data. This intentionally ignores transaction order:
-        // validation is responsible for rejecting spends that precede output creation.
+        let mut del_hashes = Vec::with_capacity(leaves.len());
+        let utxos = reconstruct_inputs(leaves, txdata, height, get_mtp, |outpoint, utxo| {
+            let block_hash = get_block_hash(utxo.creation_height)?;
+            del_hashes.push(get_leaf_hashes(
+                outpoint.txid,
+                utxo.is_coinbase,
+                outpoint.vout,
+                &utxo.txout,
+                utxo.creation_height,
+                block_hash,
+            ));
+            Ok(())
+        })?;
+        Ok((del_hashes, utxos))
+    }
+
+    /// Reconstructs leaf-only undo data for full-validation SwiftSync.
+    ///
+    /// Exactly one leaf is required for each external input, in transaction/input order.
+    /// Same-block outputs are excluded, including forward references: transaction validation
+    /// makes those outputs available only after their creating transaction has validated.
+    /// No accumulator hashing or block-hash lookup is performed. The returned metadata is
+    /// unauthenticated until the full SwiftSync aggregate cancels at the end of the session.
+    pub fn process_undo<F, E>(
+        leaves: &[CompactLeafData],
+        txdata: &[Transaction],
+        height: u32,
+        get_mtp: F,
+    ) -> Result<HashMap<OutPoint, UtxoData>, E>
+    where
+        F: FnMut(u32) -> Result<u32, E>,
+        E: From<UtreexoLeafError>,
+    {
+        reconstruct_inputs(leaves, txdata, height, get_mtp, |_, _| Ok(()))
+    }
+
+    /// Shared input classification, exact leaf-count checks and script reconstruction.
+    fn reconstruct_inputs<F, G, E>(
+        leaves: &[CompactLeafData],
+        txdata: &[Transaction],
+        height: u32,
+        mut get_mtp: F,
+        mut process_input: G,
+    ) -> Result<UtxoMap, E>
+    where
+        F: FnMut(u32) -> Result<u32, E>,
+        G: FnMut(OutPoint, &UtxoData) -> Result<(), E>,
+        E: From<UtreexoLeafError>,
+    {
         let txids: Vec<_> = txdata.iter().map(Transaction::compute_txid).collect();
         let same_block_transactions: HashMap<_, _> = txids
             .iter()
             .copied()
             .zip(txdata.iter().map(|tx| tx.output.len()))
             .collect();
+        let mut utxos = HashMap::with_capacity(leaves.len());
+        let mut leaves_iter = leaves.iter();
 
-        // Initialize return values
-        let mut del_hashes = Vec::new();
-        let mut utxos = HashMap::new();
-        let mut leaves_iter = leaves.iter().cloned();
-
-        // Skip coinbase transaction
         for (tx, txid) in txdata.iter().zip(txids).skip(1) {
             for (vin, input) in tx.input.iter().enumerate() {
                 let previous_output = input.previous_output;
-                let is_same_block_output = same_block_transactions
+                if same_block_transactions
                     .get(&previous_output.txid)
-                    .is_some_and(|output_count| (previous_output.vout as usize) < *output_count);
-                if is_same_block_output {
+                    .is_some_and(|output_count| (previous_output.vout as usize) < *output_count)
+                {
                     continue;
                 }
-                let Some(leaf) = leaves_iter.next() else {
-                    continue;
+                let leaf = leaves_iter.next().ok_or(UtreexoLeafError {
+                    leaf: None,
+                    txid,
+                    vin,
+                    kind: LeafErrorKind::MissingLeaf,
+                })?;
+                let leaf_error = |kind| UtreexoLeafError {
+                    leaf: Some(leaf.clone()),
+                    txid,
+                    vin,
+                    kind,
                 };
-
                 let creation_height = leaf.header_code >> 1;
-                // The coinbase flag is the LSB
-                let is_coinbase = (leaf.header_code & 1) != 0;
-
-                // A leaf can never legitimately claim creation at the
-                // genesis block, so reject height 0 up front.
                 if creation_height == GENESIS_HEIGHT {
-                    return Err(UtreexoLeafError {
-                        leaf,
-                        txid,
-                        vin,
-                        kind: LeafErrorKind::GenesisCreationHeight,
-                    }
-                    .into());
+                    return Err(leaf_error(LeafErrorKind::GenesisCreationHeight).into());
                 }
-
-                let hash = get_block_hash(creation_height)?;
-                let leaf =
-                    reconstruct_leaf_data(&leaf, input, hash).map_err(|e| UtreexoLeafError {
-                        leaf,
-                        txid,
-                        vin,
-                        kind: e,
-                    })?;
-
-                // creation_time is only read by the BIP68 relative lock-time check, and only
-                // when the spending input's sequence actually encodes a time-based lock, so
-                // avoid the get_mtp call otherwise.
-                let is_time_locked = input.sequence.is_time_locked();
-
-                let creation_time = if tx.is_bip68_enabled() && is_time_locked {
+                if creation_height >= height {
+                    return Err(leaf_error(LeafErrorKind::InvalidCreationHeight).into());
+                }
+                let script_pubkey = reconstruct_script_pubkey(leaf, input).map_err(leaf_error)?;
+                let creation_time = if tx.is_bip68_enabled() && input.sequence.is_time_locked() {
                     get_mtp(creation_height - 1)?
                 } else {
                     0
                 };
-
-                // Push the UTXO to remove from the set and its leaf hash (deletion hash)
-                del_hashes.push(leaf._get_leaf_hashes());
-                utxos.insert(
-                    leaf.prevout,
-                    UtxoData {
-                        txout: leaf.utxo,
-                        is_coinbase,
-                        creation_height,
-                        creation_time,
+                let utxo = UtxoData {
+                    txout: TxOut {
+                        value: Amount::from_sat(leaf.amount),
+                        script_pubkey,
                     },
-                );
+                    is_coinbase: (leaf.header_code & 1) != 0,
+                    creation_height,
+                    creation_time,
+                };
+                process_input(previous_output, &utxo)?;
+                utxos.insert(previous_output, utxo);
             }
         }
-
-        Ok((del_hashes, utxos))
+        if let Some(leaf) = leaves_iter.next() {
+            return Err(UtreexoLeafError {
+                leaf: Some(leaf.clone()),
+                txid: txdata
+                    .last()
+                    .map(Transaction::compute_txid)
+                    .unwrap_or(Txid::all_zeros()),
+                vin: txdata.last().map_or(0, |tx| tx.input.len()),
+                kind: LeafErrorKind::ExtraLeaf,
+            }
+            .into());
+        }
+        Ok(utxos)
     }
 
     /// Reconstructs the output script, also called scriptPubKey, from a [CompactLeafData] and
@@ -705,6 +758,7 @@ mod test {
     use super::ScriptPubKeyKind;
     use super::proof_util::UtreexoLeafError;
     use super::proof_util::process_proof;
+    use super::proof_util::process_undo;
     use super::proof_util::reconstruct_leaf_data;
     use crate::proof_util::LeafErrorKind;
     use crate::proof_util::reconstruct_script_pubkey;
@@ -919,12 +973,13 @@ mod test {
             spk_ty: ScriptPubKeyKind::Other(Box::new([0x51])),
         }];
 
-        // The leaf must be rejected before any block-hash lookup happens (get_mtp is called
-        // unconditionally up front, for the block's own outputs, so it isn't part of this check).
+        // Reject genesis metadata before consulting either block hashes or MTP.
         let get_block_hash = |_height| -> Result<BlockHash, TestErr> {
             panic!("get_block_hash must not be called for a rejected genesis leaf")
         };
-        let get_mtp = |_height| -> Result<u32, TestErr> { Ok(0) };
+        let get_mtp = |_height| -> Result<u32, TestErr> {
+            panic!("get_mtp must not be called for a rejected genesis leaf")
+        };
 
         let TestErr::Leaf(err) = process_proof(&leaves, &txdata, 100, get_block_hash, get_mtp)
             .expect_err("must be rejected");
@@ -1053,20 +1108,144 @@ mod test {
         };
         let get_block_hash = |_| Ok::<_, UtreexoLeafError>(BlockHash::all_zeros());
 
-        let (del_hashes, utxos) = process_proof(
-            &[leaf],
-            &[coinbase, parent, child],
-            100,
-            get_block_hash,
-            |_| panic!("inputs without time locks must not require MTP"),
-        )
-        .expect("proof data should be reconstructed");
+        let leaves = [leaf];
+        let transactions = [coinbase, parent, child];
+        let undo = process_undo::<_, UtreexoLeafError>(&leaves, &transactions, 100, |_| {
+            panic!("inputs without time locks must not require MTP")
+        })
+        .unwrap();
+        let (del_hashes, utxos) =
+            process_proof(&leaves, &transactions, 100, get_block_hash, |_| {
+                panic!("inputs without time locks must not require MTP")
+            })
+            .expect("proof data should be reconstructed");
 
         assert_eq!(del_hashes.len(), 1);
         assert_eq!(utxos.len(), 1);
         assert!(utxos.contains_key(&proof_outpoint));
         assert!(!utxos.contains_key(&parent_outpoint));
         assert!(!utxos.contains_key(&child_outpoint));
+        assert_eq!(undo, utxos);
+
+        // A forward reference is also excluded; ordinary transaction validation must
+        // reject it instead of accepting an unauthenticated undo entry for that output.
+        let [coinbase, parent, child] = transactions;
+        let forward =
+            process_undo::<_, UtreexoLeafError>(&leaves, &[coinbase, child, parent], 100, |_| {
+                panic!("inputs without time locks must not require MTP")
+            })
+            .unwrap();
+        assert_eq!(forward, utxos);
+    }
+
+    fn undo_fixture() -> ([Transaction; 2], CompactLeafData) {
+        let coinbase = Transaction {
+            version: Version::ONE,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(50),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let spending = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: OutPoint::new(bitcoin::Txid::all_zeros(), 0),
+                sequence: Sequence::MAX,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(40),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let leaf = CompactLeafData {
+            header_code: (42 << 1) | 1,
+            amount: 50,
+            spk_ty: ScriptPubKeyKind::Other(vec![0x51].into_boxed_slice()),
+        };
+        ([coinbase, spending], leaf)
+    }
+
+    #[test]
+    fn undo_and_proof_require_exact_external_leaf_count() {
+        let (transactions, leaf) = undo_fixture();
+        for leaves in [vec![], vec![leaf.clone(), leaf.clone()]] {
+            let undo_error =
+                process_undo::<_, UtreexoLeafError>(&leaves, &transactions, 100, |_| {
+                    panic!("unlocked inputs must not query MTP")
+                })
+                .unwrap_err();
+            let proof_error = process_proof::<_, _, UtreexoLeafError>(
+                &leaves,
+                &transactions,
+                100,
+                |_| Ok(BlockHash::all_zeros()),
+                |_| panic!("unlocked inputs must not query MTP"),
+            )
+            .unwrap_err();
+            for error in [undo_error, proof_error] {
+                if leaves.is_empty() {
+                    assert!(matches!(error.kind, LeafErrorKind::MissingLeaf));
+                    assert!(error.leaf.is_none());
+                } else {
+                    assert!(matches!(error.kind, LeafErrorKind::ExtraLeaf));
+                    assert_eq!(error.leaf.as_ref(), Some(&leaf));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn undo_rejects_genesis_current_and_future_creation_heights() {
+        let (transactions, mut leaf) = undo_fixture();
+        for creation_height in [0, 100, 101] {
+            leaf.header_code = (creation_height << 1) | 1;
+            let error = process_undo::<_, UtreexoLeafError>(
+                core::slice::from_ref(&leaf),
+                &transactions,
+                100,
+                |_| panic!("invalid heights must not query MTP"),
+            )
+            .unwrap_err();
+            if creation_height == 0 {
+                assert!(matches!(error.kind, LeafErrorKind::GenesisCreationHeight));
+            } else {
+                assert!(matches!(error.kind, LeafErrorKind::InvalidCreationHeight));
+            }
+        }
+    }
+
+    #[test]
+    fn undo_preserves_coinbase_metadata_and_looks_up_relative_lock_mtp() {
+        let (mut transactions, leaf) = undo_fixture();
+        transactions[1].input[0].sequence = Sequence::from_512_second_intervals(1);
+        let mut queried_heights = Vec::new();
+        let undo = process_undo::<_, UtreexoLeafError>(&[leaf], &transactions, 200, |height| {
+            queried_heights.push(height);
+            Ok(123_456)
+        })
+        .unwrap();
+        assert_eq!(queried_heights, vec![41]);
+        let utxo = &undo[&transactions[1].input[0].previous_output];
+        assert!(utxo.is_coinbase);
+        assert_eq!(utxo.creation_height, 42);
+        assert_eq!(utxo.creation_time, 123_456);
+        assert_eq!(utxo.txout.value, Amount::from_sat(50));
+        assert_eq!(utxo.txout.script_pubkey.as_bytes(), &[0x51]);
+    }
+
+    #[test]
+    fn undo_rejects_unrecoverable_scripts() {
+        let (transactions, mut leaf) = undo_fixture();
+        leaf.spk_ty = ScriptPubKeyKind::WitnessV0ScriptHash;
+        let error = process_undo::<_, UtreexoLeafError>(&[leaf], &transactions, 100, |_| {
+            panic!("unlocked inputs must not query MTP")
+        })
+        .unwrap_err();
+        assert!(matches!(error.kind, LeafErrorKind::EmptyStack));
     }
     #[test]
     fn test_leaf_hash_known_vector() {
