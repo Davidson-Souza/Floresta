@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -13,12 +14,9 @@ use bitcoin::p2p::message_blockdata::Inventory;
 use floresta_chain::ChainBackend;
 use floresta_common::service_flags;
 use floresta_common::service_flags_strings;
-use rand::distr::Distribution;
-use rand::distr::weighted::WeightedIndex;
+use rand::RngExt;
 use rand::prelude::IteratorRandom;
-use rand::seq::IndexedRandom;
 use tracing::debug;
-use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -32,6 +30,7 @@ use crate::address_man::AddressMan;
 use crate::address_man::AddressState;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
+use crate::node::blocks::BlockAuxData;
 use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
@@ -60,52 +59,99 @@ where
 {
     // === SENDING TO PEERS ===
 
-    /// Picks a `Ready` peer supporting `service`, biased toward lower message latency.
+    /// Peers ready for ordinary requests; temporary and closed connections cannot serve them.
+    pub(crate) fn ready_peers(
+        &self,
+        service: ServiceFlags,
+    ) -> impl Iterator<Item = (PeerId, &LocalPeerView)> {
+        self.peers
+            .iter()
+            .filter(move |(_, peer)| {
+                peer.state == PeerStatus::Ready
+                    && peer.kind.is_long_lived()
+                    && !peer.channel.is_closed()
+                    && peer.services.has(service)
+            })
+            .map(|(&id, peer)| (id, peer))
+    }
+
+    /// Returns the median response time among eligible peers, in milliseconds.
+    pub(crate) fn median_peer_latency(&self, service: ServiceFlags) -> Option<f64> {
+        let mut times = self
+            .ready_peers(service)
+            .filter_map(|(_, peer)| peer.message_times.value())
+            .collect::<Vec<_>>();
+        let middle = times.len() / 2;
+        (!times.is_empty()).then(|| *times.select_nth_unstable_by(middle, f64::total_cmp).1)
+    }
+
+    /// Picks a ready peer, weighted by inverse general response latency.
     ///
-    /// Each candidate weight is computed as `lowest_time / time_i`. For instance, if we have two
-    /// candidates with latencies of 50ms and 100ms, weights are 1.0 and 0.5 respectively, and the
-    /// probability of being chosen is 2/3 and 1/3. If `exclude` is `Some`, that peer is never
-    /// considered a candidate.
+    /// A peer with half the latency is twice as likely to receive the next request.
     fn choose_peer_by_latency(
         &self,
         service: ServiceFlags,
         exclude: Option<PeerId>,
-    ) -> Option<(&PeerId, &LocalPeerView)> {
-        // Epsilon is a small positive floor for `f64`. If by any chance a peer has extremely low
-        // message latency, we clamp it to `EPS` so `lowest_time / time_i` stays finite and stable.
-        const EPS: f64 = 1e-9;
+    ) -> Option<PeerId> {
+        let mut rng = rand::rng();
+        let mut selected = None;
+        let mut total_weight = 0.0;
+        let mut initial_time = None;
+        for (id, peer) in self
+            .ready_peers(service)
+            .filter(|(id, _)| Some(*id) != exclude)
+        {
+            let latency = peer.message_times.value().unwrap_or_else(|| {
+                *initial_time
+                    .get_or_insert_with(|| self.median_peer_latency(service).unwrap_or(1_000.0))
+            });
+            let weight = 1.0 / latency.max(1e-9);
+            total_weight += weight;
+            if rng.random::<f64>() * total_weight < weight {
+                selected = Some(id);
+            }
+        }
+        selected
+    }
 
-        let candidates: Vec<(&PeerId, &LocalPeerView, f64)> = self
-            .peers
-            .iter()
-            .filter(|(id, peer)| {
-                Some(**id) != exclude
-                    && peer.services.has(service)
-                    && peer.state == PeerStatus::Ready
+    /// Picks the least-loaded block provider, breaking ties by general response latency.
+    fn choose_block_peer(&self, service: ServiceFlags, exclude: Option<PeerId>) -> Option<PeerId> {
+        let mut eligible = self
+            .ready_peers(service)
+            .filter(|(id, _)| Some(*id) != exclude);
+        let first = eligible.next()?.0;
+        if eligible.next().is_none() {
+            return Some(first);
+        }
+
+        // Count current assignments once; replies, retries and disconnects already update this map.
+        let mut pending: HashMap<PeerId, usize> = HashMap::new();
+        for (request, (peer, _)) in &self.inflight {
+            if matches!(request, InflightRequests::Blocks(_)) {
+                *pending.entry(*peer).or_default() += 1;
+            }
+        }
+
+        let mut initial_time = None;
+        self.ready_peers(service)
+            .filter(|(id, _)| Some(*id) != exclude)
+            .map(|(id, peer)| {
+                (
+                    id,
+                    pending.get(&id).copied().unwrap_or(0),
+                    peer.message_times.value().unwrap_or_else(|| {
+                        *initial_time.get_or_insert_with(|| {
+                            self.median_peer_latency(service).unwrap_or(1_000.0)
+                        })
+                    }),
+                )
             })
-            .filter_map(|(id, peer)| {
-                // Get the average message latency from each peer
-                let Some(t) = peer.message_times.value() else {
-                    error!("Peer {peer:?} has no message times");
-                    return None;
-                };
-                Some((id, peer, t.max(EPS)))
+            .min_by(|(_, pending_a, latency_a), (_, pending_b, latency_b)| {
+                pending_a
+                    .cmp(pending_b)
+                    .then_with(|| latency_a.total_cmp(latency_b))
             })
-            .collect();
-
-        // Fastest observed time among candidates. Returns `None` if no candidate is found.
-        let lowest_time = candidates.iter().map(|(_, _, t)| *t).reduce(f64::min)?;
-
-        let weights: Vec<f64> = candidates
-            .iter()
-            .map(|(_, _, time)| lowest_time / time)
-            .collect();
-
-        let dist = WeightedIndex::new(&weights).ok()?;
-        let idx = dist.sample(&mut rand::rng());
-
-        let (id, peer, _) = candidates[idx];
-        Some((id, peer))
+            .map(|(id, _, _)| id)
     }
 
     /// Whether the node was configured with a fixed peer list (via `--connect`).
@@ -127,8 +173,9 @@ where
             .count()
     }
 
-    /// Sends a request to an initialized peer that supports `required_service`, chosen via a
-    /// latency-weighted distribution (lower latency => more likely).
+    /// Balances block requests by outstanding blocks; other requests use latency weighting.
+    ///
+    /// Faster block providers clear their outstanding work sooner and earn more refills.
     ///
     /// Returns an error if no ready peer has `required_service` or if sending the request failed.
     pub(crate) fn send_to_fast_peer(
@@ -157,49 +204,30 @@ where
         required_service: ServiceFlags,
         exclude: Option<PeerId>,
     ) -> Result<PeerId, WireError> {
-        let (peer_id, peer) = self
-            .choose_peer_by_latency(required_service, exclude)
-            .ok_or(WireError::NoPeersAvailable)?;
+        let peer_id = match request {
+            NodeRequest::GetBlock(..) => self.choose_block_peer(required_service, exclude),
+            _ => self.choose_peer_by_latency(required_service, exclude),
+        }
+        .ok_or(WireError::NoPeersAvailable)?;
 
-        peer.channel.send(request)?;
+        self.peers[&peer_id].channel.send(request)?;
 
-        Ok(*peer_id)
+        Ok(peer_id)
     }
 
-    #[inline]
+    /// Sends to a uniformly chosen ready, long-lived peer supporting `required_service`.
     pub(crate) fn send_to_random_peer(
-        &mut self,
+        &self,
         req: NodeRequest,
         required_service: ServiceFlags,
-    ) -> Result<u32, WireError> {
-        if self.peers.is_empty() {
-            return Err(WireError::NoPeersAvailable);
-        }
-
-        let peers = match required_service {
-            ServiceFlags::NONE => &self.peer_ids,
-            _ => self
-                .peer_by_service
-                .get(&required_service)
-                .ok_or(WireError::NoPeersAvailable)?,
-        };
-
-        if peers.is_empty() {
-            return Err(WireError::NoPeersAvailable);
-        }
-
-        let peer = peers
+    ) -> Result<PeerId, WireError> {
+        let (peer_id, peer) = self
+            .ready_peers(required_service)
             .choose(&mut rand::rng())
-            .expect("infallible: we checked that peers isn't empty");
+            .ok_or(WireError::NoPeersAvailable)?;
 
-        self.peers
-            .get(peer)
-            .ok_or(WireError::NoPeersAvailable)?
-            .channel
-            .send(req)
-            .map_err(WireError::ChannelSend)?;
-
-        Ok(*peer)
+        peer.channel.send(req)?;
+        Ok(peer_id)
     }
 
     #[inline]
@@ -301,7 +329,9 @@ where
         let good_peers_count = self.connected_peers();
         if good_peers_count > T::MAX_OUTGOING_PEERS {
             // We allow utreexo, extra and manual peers to bypass our connection limits
-            let is_utreexo_peer = matches!(version.kind, ConnectionKind::OutboundFullRelay(services) if services.has(service_flags::UTREEXO.into()));
+            let is_utreexo_peer = matches!(version.kind, ConnectionKind::OutboundFullRelay(services)
+                if services.has(service_flags::UTREEXO.into())
+                    || services.has(service_flags::UTREEXO_ARCHIVE.into()));
             let is_manual_peer = version.kind.is_manual();
             let is_extra = version.kind == ConnectionKind::Extra;
 
@@ -478,7 +508,7 @@ where
 
         #[cfg(feature = "metrics")]
         self.update_peer_metrics();
-        Ok(())
+        self.ask_for_missed_proofs()
     }
 
     /// Handles a NOTFOUND inventory by completing any matching inflight user request with `None`.
@@ -635,11 +665,20 @@ where
         self.inflight_user_requests
             .retain(|_, (requested_peer, _, _)| *requested_peer != peer);
 
+        // Revoke every proof assignment before retrying anything. Missing peers
+        // must never stand in for queued intent, even when all retries fail.
+        for block in self.blocks.values_mut() {
+            if matches!(block.aux_data, BlockAuxData::InFlight { peer: assigned, .. } if assigned == peer)
+            {
+                block.aux_data = BlockAuxData::Pending;
+            }
+        }
+
         let inflight = self
             .inflight
-            .clone()
-            .into_iter()
-            .filter(|(_k, v)| v.0 == peer)
+            .iter()
+            .filter(|(_, (requested_peer, _))| *requested_peer == peer)
+            .map(|(request, assignment)| (request.clone(), *assignment))
             .collect::<Vec<_>>();
 
         let mut retry_error = None;
@@ -652,6 +691,9 @@ where
                 // Retry the remaining requests before returning an error.
                 retry_error = Some(e);
             }
+        }
+        if let Err(error) = self.ask_for_missed_proofs() {
+            retry_error = Some(error);
         }
 
         #[cfg(feature = "metrics")]
@@ -738,8 +780,8 @@ where
     /// Checks whether some of our inflight requests have timed out.
     ///
     /// Disconnects unresponsive peers without banning them and retries their requests.
-    /// Manual peers keep their connection when requests time out.
-    /// Address timeouts only disconnect feeler peers.
+    /// Manual peers and contexts probing block capacity keep their connection on block timeout.
+    /// Address timeouts only disconnect short-lived peers.
     pub(crate) fn check_for_timeout(&mut self) -> Result<(), WireError> {
         let now = Instant::now();
 
@@ -758,40 +800,69 @@ where
         let timed_out: Vec<_> = self
             .inflight
             .iter()
-            .filter_map(|(req, (_, time))| timed_out_fn(req, time))
+            .filter_map(|(req, (peer, time))| {
+                if !self.peers.contains_key(peer) {
+                    Some(req.clone())
+                } else {
+                    timed_out_fn(req, time)
+                }
+            })
             .collect();
 
         let mut retry_error = None;
+        let mut block_timeouts_by_peer: HashMap<PeerId, usize> = HashMap::new();
+        let mut other_timeouts = 0;
+        let mut retry_failures = 0;
+        let mut oldest_timeout_secs = 0;
         for req in timed_out {
             let Some(&(peer, time)) = self.inflight.get(&req) else {
                 continue;
             };
 
-            // This request was timed out when collected, but an earlier iteration
-            // disconnecting the same peer may have retried it. So re-check timeouts.
-            if timed_out_fn(&req, &time).is_none() {
+            // An earlier timeout may already have disconnected this peer and retried its work.
+            if self.peers.contains_key(&peer) && timed_out_fn(&req, &time).is_none() {
                 continue;
             }
+
+            if matches!(req, InflightRequests::Blocks(_)) {
+                *block_timeouts_by_peer.entry(peer).or_default() += 1;
+            } else {
+                other_timeouts += 1;
+            }
+            oldest_timeout_secs =
+                oldest_timeout_secs.max(now.saturating_duration_since(time).as_secs());
 
             // Remove it now to avoid retrying it both during disconnection and below.
             self.inflight.remove(&req);
 
             debug!("Request timed out: {req:?}");
+            if matches!(
+                req,
+                InflightRequests::Blocks(_)
+                    | InflightRequests::Headers
+                    | InflightRequests::GetFilters
+                    | InflightRequests::UtreexoState(_)
+            ) && let Some(peer) = self.peers.get_mut(&peer)
+            {
+                // Silence is at least this slow, even when no reply ever arrives.
+                peer.message_times.add(T::REQUEST_TIMEOUT as f64 * 1_000.0);
+            }
+
             if let Some(peer_data) = self.peers.get(&peer) {
-                // Do not disconnect peers on missing address replies, except for
-                // short-lived connections.
+                // Missing address replies do not make an ordinary connection unusable.
                 if matches!(req, InflightRequests::GetAddresses) && !peer_data.kind.is_short_lived()
                 {
                     continue;
                 }
 
-                // Disconnect peers on timeout unless they are manual (and completed handshake).
-                if !peer_data.kind.is_manual() || matches!(req, InflightRequests::Connect(_)) {
+                let penalize =
+                    T::PENALIZE_BLOCK_TIMEOUT || !matches!(req, InflightRequests::Blocks(_));
+                if (penalize && !peer_data.kind.is_manual())
+                    || matches!(req, InflightRequests::Connect(_))
+                {
                     let idx = peer_data.address.id;
                     let _ = self.send_to_peer(peer, NodeRequest::Shutdown);
-
-                    // Remove the peer before retrying, without waiting for its task to stop.
-                    // It cannot be selected again, and the common handler discards late replies.
+                    // Remove the peer before retrying, so it cannot receive replacement work.
                     if let Err(e) = self.handle_disconnection(peer, idx) {
                         retry_error = Some(e);
                     }
@@ -799,12 +870,68 @@ where
             }
 
             if let Err(e) = self.redo_inflight_request(&req) {
-                // CRITICAL: never drop the request, so we retry it later, on the next tick.
-                // Keep the old timestamp so it stays expired.
+                retry_failures += 1;
+                // Preserve the old timestamp until dispatch succeeds, keeping the request expired.
                 self.inflight.insert(req, (peer, time));
-                // Retry the remaining requests before returning an error.
+                // One failed dispatch must not hide the remaining peers' timeouts.
                 retry_error = Some(e);
             }
+        }
+
+        let expired_proofs = self
+            .blocks
+            .iter()
+            .filter_map(|(hash, block)| match block.aux_data {
+                BlockAuxData::InFlight { peer, sent_at }
+                    if !self.peers.contains_key(&peer)
+                        || now.saturating_duration_since(sent_at).as_secs()
+                            > T::REQUEST_TIMEOUT =>
+                {
+                    Some((*hash, peer, sent_at))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for (hash, peer, sent_at) in expired_proofs {
+            // A preceding disconnection may already have reassigned this proof.
+            let Some(block) = self.blocks.get_mut(&hash) else {
+                continue;
+            };
+            if !matches!(block.aux_data, BlockAuxData::InFlight { peer: assigned, sent_at: sent }
+                if assigned == peer && sent == sent_at)
+            {
+                continue;
+            }
+            block.aux_data = BlockAuxData::Pending;
+            debug!("Proof request timed out: block={hash} peer={peer}");
+            other_timeouts += 1;
+            oldest_timeout_secs =
+                oldest_timeout_secs.max(now.saturating_duration_since(sent_at).as_secs());
+            if let Some(peer_data) = self.peers.get(&peer)
+                && !peer_data.kind.is_manual()
+            {
+                let idx = peer_data.address.id;
+                let _ = self.send_to_peer(peer, NodeRequest::Shutdown);
+                if let Err(error) = self.handle_disconnection(peer, idx) {
+                    retry_error = Some(error);
+                }
+            }
+        }
+        if let Err(error) = self.ask_for_missed_proofs() {
+            retry_failures += 1;
+            retry_error = Some(error);
+        }
+
+        // Retries replace request timestamps, so report the expired assignments before losing them.
+        if !block_timeouts_by_peer.is_empty() {
+            let block_timeouts = block_timeouts_by_peer.values().sum::<usize>();
+            let mut block_timeouts_by_peer = block_timeouts_by_peer.into_iter().collect::<Vec<_>>();
+            block_timeouts_by_peer.sort_unstable();
+            info!(
+                "Block request timeouts: blocks={block_timeouts} other_requests={other_timeouts} \
+                 retry_failures={retry_failures} oldest_age_secs={oldest_timeout_secs} \
+                 block_timeouts_by_peer={block_timeouts_by_peer:?}"
+            );
         }
 
         retry_error.map_or(Ok(()), Err)
@@ -854,35 +981,6 @@ where
         req: &InflightRequests,
     ) -> Result<(), WireError> {
         match req {
-            InflightRequests::UtreexoProof(block_hash) => {
-                if !self.has_utreexo_peers() {
-                    return Ok(());
-                }
-
-                let Some(block) = self.blocks.get(block_hash) else {
-                    // The block is no longer pending, so its proof is no longer needed.
-                    return Ok(());
-                };
-                if block.aux_data.is_some() || block.processing_since.is_some() {
-                    return Ok(());
-                }
-
-                if self.inflight.contains_key(req) {
-                    // If we already have an inflight request for this block, we don't need to redo it
-                    return Ok(());
-                }
-
-                let peer = self.send_to_fast_peer(
-                    self.block_proof_request(*block_hash),
-                    service_flags::UTREEXO.into(),
-                )?;
-
-                self.inflight.insert(
-                    InflightRequests::UtreexoProof(*block_hash),
-                    (peer, Instant::now()),
-                );
-            }
-
             InflightRequests::Blocks(block) => {
                 self.request_blocks(vec![*block])?;
             }
@@ -906,9 +1004,6 @@ where
             }
 
             InflightRequests::GetFilters => {
-                if !self.has_compact_filters_peer() {
-                    return Ok(());
-                }
                 let Some(filters) = self.block_filters.as_ref() else {
                     return Ok(());
                 };
@@ -958,11 +1053,7 @@ where
 
     /// Records response latency for the peer currently assigned to the request.
     ///
-    /// We need this information for two purposes:
-    /// 1. To calculate the average time taken to respond to messages from peers, which we use
-    ///    to select the fastest peer when sending requests.
-    /// 2. If `metrics` feature is enabled, we record the time taken for all peers on a histogram,
-    ///    and expose it as a prometheus metric.
+    /// Batched blocks and filters use each reply's elapsed time from the shared request timestamp.
     pub(crate) fn register_message_time(
         &mut self,
         notification: &PeerMessages,

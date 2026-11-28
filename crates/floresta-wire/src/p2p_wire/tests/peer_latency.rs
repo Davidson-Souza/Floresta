@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Regression tests for shared peer latency and timeout handling.
+//! Regression tests for peer scheduling, shared latency, and timeout handling.
 
 #[cfg(test)]
 mod tests {
@@ -15,10 +15,17 @@ mod tests {
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
     use floresta_chain::pruned_utreexo::BlockchainInterface;
+    use floresta_common::Ema;
+    use floresta_common::service_flags;
+    use floresta_compact_filters::flat_filters_store::FlatFiltersStore;
+    use floresta_compact_filters::network_filters::NetworkFilters;
     use tokio::sync::mpsc::unbounded_channel;
     use tokio::sync::oneshot;
 
+    use crate::block_proof::UtreexoProofMask;
+    use crate::node::BlockAuxData;
     use crate::node::ConnectionKind;
+    use crate::node::InflightBlock;
     use crate::node::InflightRequests;
     use crate::node::NodeRequest;
     use crate::node::PeerStatus;
@@ -28,6 +35,7 @@ mod tests {
     use crate::node::sync_ctx::SyncNode;
     use crate::node_context::NodeContext;
     use crate::node_handle::UserRequest;
+    use crate::p2p_wire::error::WireError;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::tests::utils::PeerData;
     use crate::p2p_wire::tests::utils::SetupNodeArgs;
@@ -51,10 +59,292 @@ mod tests {
         // Set the initial latency and clear handshake requests ourselves because these
         // tests call node methods directly, without running the node's event loop.
         for peer in node.peers.values_mut() {
+            peer.services |= ServiceFlags::NETWORK;
             peer.message_times.add(1.0);
         }
         node.inflight.clear();
         node
+    }
+
+    #[tokio::test]
+    async fn test_block_batches_balance_outstanding_work_and_refill_faster_peers() {
+        let mut node = latency_node::<SyncNode>();
+        node.peers.get_mut(&1).unwrap().message_times.add(10_000.0);
+        let hashes = (1..=6)
+            .map(|height| node.chain.get_block_hash(height).unwrap())
+            .collect::<Vec<_>>();
+
+        node.request_blocks(hashes[..2].to_vec()).unwrap();
+        for hash in &hashes[..2] {
+            assert_eq!(node.inflight[&InflightRequests::Blocks(*hash)].0, 0);
+        }
+        // Outstanding blocks take priority over the faster peer's latency score.
+        node.request_blocks(hashes[2..4].to_vec()).unwrap();
+        for hash in &hashes[2..4] {
+            assert_eq!(node.inflight[&InflightRequests::Blocks(*hash)].0, 1);
+        }
+        for hash in &hashes[..2] {
+            node.inflight.remove(&InflightRequests::Blocks(*hash));
+        }
+        node.request_blocks(hashes[4..].to_vec()).unwrap();
+        for hash in &hashes[4..] {
+            assert_eq!(node.inflight[&InflightRequests::Blocks(*hash)].0, 0);
+        }
+        assert_eq!(node.inflight.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn test_block_scheduling_ignores_other_outstanding_requests() {
+        let mut node = latency_node::<SyncNode>();
+        node.peers.get_mut(&1).unwrap().message_times.add(10_000.0);
+        let hash = node.chain.get_block_hash(1).unwrap();
+        for request in [
+            InflightRequests::Headers,
+            InflightRequests::GetFilters,
+            InflightRequests::UtreexoState(0),
+        ] {
+            node.inflight.insert(request, (0, Instant::now()));
+        }
+        node.blocks.insert(
+            hash,
+            InflightBlock {
+                peer: 0,
+                block: None,
+                aux_data: BlockAuxData::InFlight {
+                    peer: 0,
+                    sent_at: Instant::now(),
+                },
+                processing_since: None,
+            },
+        );
+        node.request_blocks(vec![hash]).unwrap();
+        assert_eq!(node.inflight[&InflightRequests::Blocks(hash)].0, 0);
+    }
+
+    #[tokio::test]
+    async fn test_block_scheduling_needs_ready_service_peers_but_no_latency_samples() {
+        let mut node = latency_node::<SyncNode>();
+        node.peers.get_mut(&0).unwrap().message_times = Ema::with_half_life_50();
+        node.peers.get_mut(&1).unwrap().state = PeerStatus::Awaiting;
+        let mut wrong_service = node.peers[&0].clone();
+        wrong_service.services = ServiceFlags::NONE;
+        node.peers.insert(2, wrong_service);
+        for (id, kind) in [
+            (3, ConnectionKind::Feeler),
+            (4, ConnectionKind::Extra),
+            (5, ConnectionKind::AddrFetch),
+        ] {
+            let mut peer = node.peers[&0].clone();
+            peer.kind = kind;
+            node.peers.insert(id, peer);
+        }
+        let mut banned = node.peers[&0].clone();
+        banned.state = PeerStatus::Banned;
+        node.peers.insert(6, banned);
+
+        for (height, kind) in [
+            (1, ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK)),
+            (2, ConnectionKind::Manual),
+            (3, ConnectionKind::BlockRelayOnly(ServiceFlags::NETWORK)),
+        ] {
+            node.peers.get_mut(&0).unwrap().kind = kind;
+            let hash = node.chain.get_block_hash(height).unwrap();
+            node.request_blocks(vec![hash]).unwrap();
+            assert_eq!(node.inflight[&InflightRequests::Blocks(hash)].0, 0);
+        }
+        node.peers.get_mut(&0).unwrap().state = PeerStatus::Awaiting;
+        let hash = node.chain.get_block_hash(4).unwrap();
+        assert!(matches!(
+            node.request_blocks(vec![hash]),
+            Err(WireError::NoPeersAvailable)
+        ));
+        assert!(!node.inflight.contains_key(&InflightRequests::Blocks(hash)));
+    }
+
+    #[tokio::test]
+    async fn test_disconnected_fresh_requests_retry_when_replacement_arrives() {
+        let mut node = latency_node::<SyncNode>();
+        for peer in node.peers.values_mut() {
+            peer.services = ServiceFlags::NETWORK;
+        }
+        let hashes = [
+            node.chain.get_block_hash(1).unwrap(),
+            node.chain.get_block_hash(2).unwrap(),
+        ];
+        let sent_at = Instant::now();
+        for hash in hashes {
+            node.inflight
+                .insert(InflightRequests::Blocks(hash), (0, sent_at));
+            // SwiftSync may reserve pending slots before the block arrives.
+            node.blocks.insert(
+                hash,
+                InflightBlock {
+                    peer: 0,
+                    block: None,
+                    aux_data: BlockAuxData::Pending,
+                    processing_since: None,
+                },
+            );
+        }
+        let (closed_sender, closed_receiver) = unbounded_channel();
+        drop(closed_receiver);
+        node.peers.get_mut(&1).unwrap().channel = closed_sender;
+        let original = node.inflight.clone();
+        let idx = node.peers[&0].address.id;
+        assert!(node.handle_disconnection(0, idx).is_err());
+        assert_eq!(node.inflight, original);
+        assert!(node.check_for_timeout().is_err());
+        assert_eq!(node.inflight, original);
+
+        let (sender, mut messages) = unbounded_channel();
+        node.peers.get_mut(&1).unwrap().channel = sender;
+        node.check_for_timeout().unwrap();
+        for _ in hashes {
+            let NodeRequest::GetBlock(requested, _) = messages.try_recv().unwrap() else {
+                panic!("replacement must receive every missing block");
+            };
+            assert_eq!(requested.len(), 1);
+            assert!(hashes.contains(&requested[0]));
+        }
+        for hash in hashes {
+            let (peer, retried_at) = node.inflight[&InflightRequests::Blocks(hash)];
+            assert_eq!(peer, 1);
+            assert!(retried_at > sent_at);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_proof_retry_survives_no_service_peers_and_preserves_session_mask() {
+        for leaf_data_only in [false, true] {
+            for timeout in [false, true] {
+                let mut node = latency_node::<SyncNode>();
+                node.leaf_data_only = leaf_data_only;
+                let hash = node.chain.get_block_hash(1).unwrap();
+                let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+                node.blocks.insert(
+                    hash,
+                    InflightBlock {
+                        peer: 0,
+                        block: None,
+                        aux_data: BlockAuxData::InFlight {
+                            peer: 0,
+                            sent_at: expired,
+                        },
+                        processing_since: None,
+                    },
+                );
+                node.peers.get_mut(&1).unwrap().services = ServiceFlags::NONE;
+                node.peer_by_service.clear();
+                if timeout {
+                    node.check_for_timeout().unwrap();
+                } else {
+                    let idx = node.peers[&0].address.id;
+                    node.handle_disconnection(0, idx).unwrap();
+                }
+                assert!(!node.peers.contains_key(&0));
+                assert!(matches!(node.blocks[&hash].aux_data, BlockAuxData::Pending));
+                node.check_for_timeout().unwrap();
+                assert!(matches!(node.blocks[&hash].aux_data, BlockAuxData::Pending));
+
+                let (sender, mut messages) = unbounded_channel();
+                let peer = node.peers.get_mut(&1).unwrap();
+                peer.channel = sender;
+                peer.services = service_flags::UTREEXO.into();
+                if leaf_data_only {
+                    node.check_for_timeout().unwrap();
+                    assert!(matches!(node.blocks[&hash].aux_data, BlockAuxData::Pending));
+                    assert!(messages.try_recv().is_err());
+                    node.peers.get_mut(&1).unwrap().services = service_flags::UTREEXO_ARCHIVE.into();
+                }
+                node.check_for_timeout().unwrap();
+                let expected = if leaf_data_only {
+                    UtreexoProofMask::new().request_leaf_data()
+                } else {
+                    UtreexoProofMask::request_all()
+                };
+                assert!(matches!(
+                    messages.try_recv().unwrap(),
+                    NodeRequest::GetBlockProof((requested, _, _, mask))
+                        if requested == hash && mask == expected
+                ));
+                assert!(matches!(
+                    node.blocks[&hash].aux_data,
+                    BlockAuxData::InFlight { peer: 1, sent_at } if sent_at > expired
+                ));
+                node.ask_for_missed_proofs().unwrap();
+                assert!(messages.try_recv().is_err());
+                assert!(node.inflight.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_manual_proof_timeout_retries_without_disconnecting() {
+        let mut node = latency_node::<SyncNode>();
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+        node.peers.get_mut(&1).unwrap().services = ServiceFlags::NONE;
+        let (sender, mut messages) = unbounded_channel();
+        let peer = node.peers.get_mut(&0).unwrap();
+        peer.kind = ConnectionKind::Manual;
+        peer.services = service_flags::UTREEXO.into();
+        peer.channel = sender;
+        node.blocks.insert(
+            hash,
+            InflightBlock {
+                peer: 0,
+                block: None,
+                aux_data: BlockAuxData::InFlight {
+                    peer: 0,
+                    sent_at: expired,
+                },
+                processing_since: None,
+            },
+        );
+
+        node.check_for_timeout().unwrap();
+        assert!(node.peers.contains_key(&0));
+        assert!(matches!(
+            messages.try_recv().unwrap(),
+            NodeRequest::GetBlockProof((requested, _, _, _)) if requested == hash
+        ));
+        assert!(matches!(
+            node.blocks[&hash].aux_data,
+            BlockAuxData::InFlight { peer: 0, sent_at } if sent_at > expired
+        ));
+        assert!(messages.try_recv().is_err());
+        assert!(node.inflight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_filter_retry_survives_loss_of_last_filter_peer() {
+        let mut node = latency_node::<SyncNode>();
+        let store =
+            FlatFiltersStore::new(format!("./tmp-db/{}.retry_filters", rand::random::<u32>()));
+        node.block_filters = Some(Arc::new(NetworkFilters::new(store)));
+        let expired = Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1);
+        node.inflight
+            .insert(InflightRequests::GetFilters, (0, expired));
+        node.peers.get_mut(&1).unwrap().services = ServiceFlags::NONE;
+        node.peer_by_service.clear();
+        let idx = node.peers[&0].address.id;
+        assert!(node.handle_disconnection(0, idx).is_err());
+        assert_eq!(node.inflight[&InflightRequests::GetFilters], (0, expired));
+        assert!(node.check_for_timeout().is_err());
+        assert_eq!(node.inflight[&InflightRequests::GetFilters], (0, expired));
+
+        let (sender, mut messages) = unbounded_channel();
+        let peer = node.peers.get_mut(&1).unwrap();
+        peer.channel = sender;
+        peer.services = ServiceFlags::COMPACT_FILTERS;
+        node.check_for_timeout().unwrap();
+        assert!(matches!(
+            messages.try_recv().unwrap(),
+            NodeRequest::GetFilter((stop_hash, start_height))
+                if stop_hash == node.last_filter && start_height == 1
+        ));
+        assert_eq!(node.inflight[&InflightRequests::GetFilters].0, 1);
+        assert!(node.inflight[&InflightRequests::GetFilters].1 > expired);
     }
 
     #[tokio::test]

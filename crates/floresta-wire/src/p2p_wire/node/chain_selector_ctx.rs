@@ -82,6 +82,7 @@ use crate::node::NodeNotification;
 use crate::node::NodeRequest;
 use crate::node::UtreexoNode;
 use crate::node::WitnessMode;
+use crate::node::blocks::BlockAuxData;
 use crate::node::periodic_job;
 use crate::node_context::LoopControl;
 use crate::node_context::NodeContext;
@@ -422,6 +423,7 @@ where
 
         let (leaf_data, proof, _) = inflight_block
             .aux_data
+            .into_ready()
             .expect("Block proof and leaf data should be present");
 
         let block = inflight_block.block.ok_or(WireError::BlockNotFound)?;
@@ -514,7 +516,7 @@ where
                     return Ok(InflightBlock {
                         peer,
                         block: Some(Arc::new(block)),
-                        aux_data: Some((uproof.leaf_data, proof, peer)),
+                        aux_data: BlockAuxData::Ready((uproof.leaf_data, proof, peer)),
                         processing_since: None,
                     });
                 }
@@ -689,6 +691,7 @@ where
         let block = self.get_block_and_proof(rand_peer, fork).await?;
         let (leaf_data, proof, _) = block
             .aux_data
+            .into_ready()
             .expect("Block proof and leaf data should be present");
         let block = block.block.ok_or(WireError::BlockNotFound)?;
 

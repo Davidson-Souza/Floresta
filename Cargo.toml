@@ -94,6 +94,12 @@ floresta-metrics = { path = "crates/floresta-metrics" }
 unused_async = "deny"
 use_self = "deny"
 
+[profile.release-with-debug]
+inherits = "release"
+strip = false     # don't strip symbol tables and metadata for profiling
+debug = true
+codegen-units = 8
+
 [profile.release]
 opt-level = 3     # maximum optimization level
 strip = true      # strip symbol tables and metadata

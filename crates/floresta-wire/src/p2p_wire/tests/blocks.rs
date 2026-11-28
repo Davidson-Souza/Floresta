@@ -178,12 +178,7 @@ mod tests {
 
         // Coinbase-only: no proof needed, aux_data is ready
         let inflight_block = node.blocks.get(&block_hash).unwrap();
-        assert!(inflight_block.aux_data.is_some());
-        assert!(
-            !node
-                .inflight
-                .contains_key(&InflightRequests::UtreexoProof(block_hash))
-        );
+        assert!(inflight_block.aux_data.is_ready());
     }
 
     #[tokio::test]
@@ -197,11 +192,6 @@ mod tests {
         // The block is discarded before structure validation, so it is not stored,
         // no proof is requested and the peer is only penalized with a banscore.
         assert!(!node.blocks.contains_key(&block_hash));
-        assert!(
-            !node
-                .inflight
-                .contains_key(&InflightRequests::UtreexoProof(block_hash))
-        );
         let peer = node.peers.get(&PEER_TEST).unwrap();
         assert_eq!(peer.state, PeerStatus::Ready);
         assert_eq!(peer.banscore, 5);
@@ -230,13 +220,6 @@ mod tests {
                 .inflight_user_requests
                 .contains_key(&UserRequest::Block(block_hash))
         );
-
-        // The proof request should NOT happen.
-        assert!(
-            !node
-                .inflight
-                .contains_key(&InflightRequests::UtreexoProof(block_hash))
-        );
     }
 
     #[tokio::test]
@@ -254,12 +237,6 @@ mod tests {
         assert_eq!(
             node.peers.get(&PEER_TEST).unwrap().state,
             PeerStatus::Banned
-        );
-        // The proof request should NOT happen.
-        assert!(
-            !node
-                .inflight
-                .contains_key(&InflightRequests::UtreexoProof(block_hash))
         );
     }
 
@@ -288,11 +265,7 @@ mod tests {
         );
 
         // The proof request should NOT happen.
-        assert!(
-            !node
-                .inflight
-                .contains_key(&InflightRequests::UtreexoProof(block_hash))
-        );
+        assert!(!node.blocks.contains_key(&block_hash));
     }
 
     #[tokio::test]

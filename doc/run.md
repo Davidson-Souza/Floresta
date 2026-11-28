@@ -50,6 +50,84 @@ proof. Swift Sync commits its result only after the aggregate and supply checks
 pass. Invalid undo data or a failed final check causes a fallback to ordinary
 Utreexo proof sync without invalidating headers based on unauthenticated undo data.
 
+Swift Sync continuously refills an adaptive window of incomplete downloads,
+balancing requests across eligible peers by outstanding work and response latency.
+In full-validation mode, a slot stays occupied until both the block body and undo
+data arrive, including while a timed-out or disconnected undo request awaits retry.
+The controller counts the block's bytes once, when the second required input arrives,
+so fast block downloads cannot hide slow undo downloads (or vice versa). Observation
+timing uses the slower median latency of block and archive providers. AssumeValid
+mode still measures block bodies alone. Queued blocks and active validation workers
+do not occupy network slots. The window can shrink without cancelling existing downloads.
+
+A separate prefetch budget holds at most 2,000 blocks plus the worker count across
+outstanding downloads, incomplete block/undo pairs, queued blocks, and active workers.
+Downloads refill on arrival and after worker completion to keep work queued without
+unbounded buffering. When this budget throttles downloads, the controller discards
+the throughput comparison instead of treating CPU delays as a network slowdown.
+Missing undo remains part of the network window, not CPU backpressure.
+
+Timed-out requests are retried during maintenance, and disconnected peers' work
+is reassigned when a replacement is available. If no suitable peer is available,
+requests remain pending rather than being discarded. Missing block and undo
+requests are recovered even after the download cursor reaches the hints' stop
+height or the window is full; older unfinished blocks must still be validated
+before Swift Sync can finish. A failed retry does not prevent other outstanding
+requests from being retried.
+
+A bad transaction Merkle root or witness commitment rejects the received block
+body, not its header. Both full-validation and AssumeValid Swift Sync retain
+the hints and retry the block after rejecting its supplying peer, rather than
+aborting the session. Other full-validation failures still fall back to proof
+sync when unauthenticated undo data could be responsible.
+
+Full-validation Swift Sync requests historical undo data only from peers advertising
+`UTREEXO_ARCHIVE`, including retries after timeouts or disconnections. `UTREEXO`
+alone does not promise undo data for old blocks. Swift Sync seeks archive peers
+and protects them from slow-peer rotation; without one, undo work stays pending
+instead of falling back to a non-archive provider. Ordinary near-tip proof
+requests continue to require `UTREEXO`.
+
+User requests remain available during Swift Sync. Local requests such as
+`getpeerinfo` do not depend on download-window capacity, and user-requested
+network fetches have a separate inflight limit. Block replies retain witnesses
+even during AssumeValid sync and do not consume blocks still needed by sync
+workers. Cancelling a user request does not discard the corresponding sync block.
+
+The `SwiftSync download`, `SwiftSync diagnostics`, and `SwiftSync peers` log
+entries report the current window, pending downloads, response ages, and
+throughput. Socket-read rates include protocol traffic and duplicate transfers.
+`download_throughput` (formerly `useful_throughput`) measures block bytes whose
+required downloads have completed, before validation; it is not the sum of block
+and undo wire bytes. `waiting_blocks` includes blocks missing either required input.
+`processed_block_mbps` remains a separate validation-throughput diagnostic and does
+not control the download window.
+The `ready_blocks` field (formerly `queued_blocks`) counts downloaded blocks
+waiting for a validation worker, excluding blocks already assigned to workers.
+Full-validation Swift Sync requires both the block and undo data to be present;
+AssumeValid Swift Sync does not require undo data.
+
+`SwiftSync undo` reports `received_undo` replies, `received_undo_leaves` leaf
+entries, and `ignored_undo` unsolicited replies during each diagnostics interval.
+Received counts include ignored replies; an empty undo reply still counts as one
+reply. `inflight_undo` counts requests successfully dispatched to a peer, and
+`oldest_undo_request_secs` measures their age. `pending_undo` counts queued undo
+requests awaiting an eligible peer or a successful send. `waiting_undo` is their
+sum, including blocks still downloading but excluding active workers and
+AssumeValid sessions. `archive_peers` counts ready, usable `UTREEXO_ARCHIVE` peers.
+
+Each buffered block owns its auxiliary-data state: queued request, inflight
+request, ready data, or data transferred to validation. Failed sends, timeouts,
+and disconnections retain queued request intent; receiving data replaces that
+intent rather than relying on a separate request table. New archive peers drain
+the queue even when the block-download window is full. Ready and worker-owned
+data are not requested again.
+
+Full-validation Swift Sync pauses new block batches while no ready archive peer
+is available. Already admitted blocks remain reserved and retryable. A real
+network request cannot remain inflight without a peer; `pending_undo` makes this
+condition explicit instead of reporting disconnected assignments as inflight.
+
 ## TLS
 
 By default, `florestad` will run an Electrum server without encryption, but you can add TLS encryption to Electrum communication:
