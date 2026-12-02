@@ -462,12 +462,64 @@ impl<PersistedState: ChainStore> ChainState<PersistedState> {
 
         let validation_index = self.get_last_valid_block(&new_tip)?;
         let depth = self.get_chain_depth(&new_tip)?;
+
+        if self.is_assumed(&validation_index)? {
+            return self.drop_assumption(&new_tip, &current_best_block, &fork_point, depth);
+        }
+
         let acc = self.reorg_acc(validation_index)?;
 
         self.mark_chain_as_inactive(&current_best_block, fork_point.block_hash())?;
         self.mark_chain_as_active(&new_tip, fork_point.block_hash())?;
 
         self.change_active_chain(&new_tip, validation_index, depth, acc);
+
+        Ok(())
+    }
+
+    /// Whether we took this block as valid without holding its roots, as `assumeutreexo` and
+    /// SwiftSync do.
+    fn is_assumed(&self, block: &BlockHash) -> Result<bool, BlockchainError> {
+        Ok(matches!(
+            self.get_disk_block_header(block)?,
+            DiskBlockHeader::AssumedValid(_, _)
+        ))
+    }
+
+    /// Gives up an `assumeutreexo` assumption that a reorg made wrong.
+    ///
+    /// The assumed accumulator describes a chain we abandoned, and no block below the assumed
+    /// one holds roots of its own. The empty accumulator at genesis is the only state left that
+    /// we can trust, so we go back to it and validate the new chain from there.
+    fn drop_assumption(
+        &self,
+        new_tip: &BlockHeader,
+        old_tip: &BlockHeader,
+        fork_point: &BlockHeader,
+        depth: u32,
+    ) -> Result<(), BlockchainError> {
+        warn!(
+            "A reorg to {} made our assumeutreexo state wrong, validating from genesis",
+            new_tip.block_hash()
+        );
+
+        let fork_hash = fork_point.block_hash();
+        self.mark_chain_as_inactive(old_tip, fork_hash)?;
+        self.mark_chain_as_active(new_tip, fork_hash)?;
+
+        let mut header = *fork_point;
+        while !self.is_genesis(&header) {
+            let height = self
+                .get_block_height(&header.block_hash())?
+                .ok_or(BlockchainError::BlockNotPresent)?;
+
+            self.update_header(&DiskBlockHeader::HeadersOnly(header, height))?;
+            header = *self.get_ancestor(&header)?;
+        }
+
+        let genesis = self.get_block_hash(0)?;
+        self.change_active_chain(new_tip, genesis, depth, Stump::new());
+        self.update_ibd(IBDState::ProofSync);
 
         Ok(())
     }
@@ -1392,23 +1444,25 @@ impl<PersistedState: ChainStore> UpdatableChainstate for ChainState<PersistedSta
     ) -> Result<bool, BlockchainError> {
         let assumed_header = self.get_disk_block_header(&assumed_hash)?;
 
-        let mut header = assumed_header;
-        let mut hash = assumed_hash;
-        loop {
-            if self.is_genesis(&header) {
-                break;
-            }
+        if !matches!(
+            assumed_header,
+            DiskBlockHeader::HeadersOnly(_, _)
+                | DiskBlockHeader::FullyValid(_, _)
+                | DiskBlockHeader::AssumedValid(_, _)
+        ) {
+            return Ok(false);
+        }
 
-            let height = header.try_height()?;
+        let mut curr_header = self.get_ancestor(&assumed_header)?;
+
+        while !self.is_genesis(&curr_header) {
+            let height = curr_header.try_height()?;
             self.update_header_and_index(
-                &DiskBlockHeader::FullyValid(*header, height),
-                hash,
+                &DiskBlockHeader::AssumedValid(*curr_header, height),
+                curr_header.block_hash(),
                 height,
             )?;
-
-            // Move to the previous block
-            header = self.get_ancestor(&header)?;
-            hash = header.block_hash();
+            curr_header = self.get_ancestor(&curr_header)?;
         }
 
         // Update the tip and accumulator data with our assumed tip
@@ -1714,6 +1768,7 @@ mod test {
     use crate::extensions::WorkExt;
     use crate::prelude::HashMap;
     use crate::proof_util::process_proof;
+    use crate::pruned_utreexo::IBDState;
     use crate::pruned_utreexo::consensus::Consensus;
     use crate::pruned_utreexo::error::BlockValidationErrors;
     use crate::pruned_utreexo::utxo_data::UtxoData;
@@ -3237,13 +3292,12 @@ mod test {
                 .unwrap();
         }
 
-        // `mark_chain_as_assumed` takes a whole range as `FullyValid` but only saves the roots
-        // for genesis, so every assumed block above our validation index has none. This is the
-        // state an assume-utreexo node runs in, and a reorg landing on one of those blocks
-        // can't find the accumulator it has to publish.
+        // Mark the fork point as validated without saving any roots for it. A store can only
+        // reach this shape if it drifted, and it is the shape that makes `reorg_acc` fail: a
+        // reorg lands on a block that claims to be validated but has no accumulator to publish.
         let acc = chain.acc();
         chain
-            .mark_chain_as_assumed(acc.clone(), short_chain[9].block_hash())
+            .mark_block_as_valid(short_chain[4].block_hash())
             .unwrap();
 
         assert!(chain.get_roots_for_block(5).unwrap().is_none());
@@ -3252,8 +3306,8 @@ mod test {
         let validation_index = chain.get_validation_index().unwrap();
         let block_after_fork = chain.get_block_hash(6).unwrap();
 
-        // The long chain forks at block 5, one of the assumed blocks, so this reorg fails when
-        // it looks for the accumulator that goes with the new validation index.
+        // The long chain forks at block 5, so that broken header becomes the new validation
+        // index, and the reorg fails when it looks for the accumulator that goes with it.
         let error = long_chain
             .iter()
             .find_map(|block| chain.accept_header(block.header).err());
@@ -3273,6 +3327,46 @@ mod test {
         );
         assert_eq!(chain.get_block_hash(6).unwrap(), block_after_fork);
         assert_eq!(chain.acc(), acc);
+    }
+
+    #[test]
+    fn assuming_a_chain_marks_the_blocks_we_did_not_validate() {
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+        let chain_blocks: Vec<Block> = blocks[0]
+            .iter()
+            .map(|s| deserialize_hex(s).unwrap())
+            .collect();
+
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        for block in &chain_blocks {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let acc = Stump {
+            leaves: 42,
+            roots: vec![BitcoinNodeHash::Some([1; 32])],
+        };
+        chain
+            .mark_chain_as_assumed(acc, chain_blocks[9].block_hash())
+            .unwrap();
+
+        let assumed = chain.get_block_hash(10).unwrap();
+        assert!(matches!(
+            chain.get_disk_block_header(&assumed).unwrap(),
+            DiskBlockHeader::FullyValid(_, 10)
+        ));
+
+        for height in 1..10 {
+            let hash = chain.get_block_hash(height).unwrap();
+            let header = chain.get_disk_block_header(&hash).unwrap();
+
+            assert!(
+                matches!(header, DiskBlockHeader::AssumedValid(_, _)),
+                "block {height} is assumed, not validated, but is stored as {header:?}",
+            );
+        }
     }
 
     #[test]
@@ -3340,5 +3434,122 @@ mod test {
             acc,
             "a restart must not throw the assumed accumulator away",
         );
+    }
+
+    #[test]
+    fn a_reorg_into_the_assumed_range_drops_the_assumption() {
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        let short_chain = parse_blocks(&blocks[0]);
+        let long_chain = parse_blocks(&blocks[1]);
+
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let acc = Stump {
+            leaves: 42,
+            roots: vec![BitcoinNodeHash::Some([1; 32])],
+        };
+        chain
+            .mark_chain_as_assumed(acc.clone(), short_chain[9].block_hash())
+            .unwrap();
+
+        assert_eq!(chain.get_validation_index().unwrap(), 10);
+        assert_eq!(chain.acc(), acc);
+
+        for block in &long_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        assert_eq!(
+            chain.get_best_block().unwrap().1,
+            long_chain.last().unwrap().block_hash(),
+            "the new chain has more work, so it has to win",
+        );
+        assert_eq!(chain.get_validation_index().unwrap(), 0);
+        assert_eq!(
+            chain.acc(),
+            Stump::new(),
+            "the assumed accumulator belongs to a chain we abandoned",
+        );
+        assert_eq!(chain.ibd_state(), IBDState::ProofSync);
+
+        for height in 1..=chain.get_best_block().unwrap().0 {
+            let hash = chain.get_block_hash(height).unwrap();
+            let header = chain.get_disk_block_header(&hash).unwrap();
+
+            assert!(
+                matches!(header, DiskBlockHeader::HeadersOnly(_, _)),
+                "block {height} has to go back to `HeadersOnly`, but is stored as {header:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn an_abandoned_assumption_is_not_assumed_again() {
+        let json_blocks = include_str!("../../testdata/test_reorg.json");
+        let blocks: Vec<Vec<&str>> = serde_json::from_str(json_blocks).unwrap();
+
+        let parse_blocks = |blocks: &[&str]| {
+            blocks
+                .iter()
+                .map(|s| deserialize_hex(s).unwrap())
+                .collect::<Vec<Block>>()
+        };
+
+        let short_chain = parse_blocks(&blocks[0]);
+        let long_chain = parse_blocks(&blocks[1]);
+
+        let chain = setup_test_chain(Network::Regtest, AssumeValidArg::Hardcoded, None);
+
+        for block in &short_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        let acc = Stump {
+            leaves: 42,
+            roots: vec![BitcoinNodeHash::Some([1; 32])],
+        };
+        let assumed_hash = short_chain[9].block_hash();
+        chain
+            .mark_chain_as_assumed(acc.clone(), assumed_hash)
+            .unwrap();
+
+        for block in &long_chain {
+            chain.accept_header(block.header).unwrap();
+        }
+
+        assert_eq!(chain.get_validation_index().unwrap(), 0);
+
+        let assumed = chain.mark_chain_as_assumed(acc, assumed_hash).unwrap();
+
+        assert!(!assumed, "a block outside the best chain can't be assumed");
+        assert_eq!(
+            chain.get_best_block().unwrap().1,
+            long_chain.last().unwrap().block_hash(),
+        );
+        assert_eq!(chain.get_validation_index().unwrap(), 0);
+        assert_eq!(chain.acc(), Stump::new());
+
+        for height in 1..=chain.get_best_block().unwrap().0 {
+            let hash = chain.get_block_hash(height).unwrap();
+            let header = chain.get_disk_block_header(&hash).unwrap();
+
+            assert!(
+                matches!(header, DiskBlockHeader::HeadersOnly(_, _)),
+                "block {height} must stay `HeadersOnly`, but is stored as {header:?}",
+            );
+        }
     }
 }
