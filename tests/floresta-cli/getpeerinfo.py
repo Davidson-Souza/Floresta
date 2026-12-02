@@ -18,6 +18,7 @@ EXPECTED_KEYS = {
     "addr",
     "services",
     "servicesnames",
+    "version",
     "subver",
     "initial_height",
     "connection_type",
@@ -57,6 +58,7 @@ def assert_peer_info_shape(peer):
     assert isinstance(peer["addr"], str)
     assert isinstance(peer["services"], str)
     assert isinstance(peer["servicesnames"], list)
+    assert isinstance(peer["version"], int)
     assert isinstance(peer["subver"], str)
     assert isinstance(peer["initial_height"], int)
     assert peer["connection_type"] in EXPECTED_KINDS
@@ -93,6 +95,7 @@ def test_peer_info(florestad_node, bitcoind_node, node_manager):
     compare_fields(peer, EXPECTED_PEER_INFO)
     assert abs(peer["timeoffset"]) < 60
     assert "Satoshi" in peer["subver"]
+    assert peer["version"] > 0
 
 
 def has_ready_peer(node):
