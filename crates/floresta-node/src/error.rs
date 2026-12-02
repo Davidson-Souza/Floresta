@@ -35,6 +35,10 @@ pub enum FlorestadError {
     /// Script validation error, such as an invalid script or a failed evaluation.
     ScriptValidation(bitcoin::blockdata::script::Error),
 
+    /// The experimental script validator could not be initialized.
+    #[cfg(feature = "experimental-script")]
+    ExperimentalScript(String),
+
     /// Blockchain backend error, such as a missing block.
     Blockchain(BlockchainError),
 
@@ -141,6 +145,13 @@ impl Display for FlorestadError {
             Self::Io(err) => write!(f, "Io error {err}"),
             Self::ScriptValidation(err) => {
                 write!(f, "Error during script evaluation: {err}")
+            }
+            #[cfg(feature = "experimental-script")]
+            Self::ExperimentalScript(err) => {
+                write!(
+                    f,
+                    "Could not configure experimental script validation: {err}"
+                )
             }
             Self::Blockchain(err) => {
                 write!(f, "Error with our blockchain backend: {err:?}")

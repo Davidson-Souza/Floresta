@@ -66,6 +66,10 @@ pub struct UtreexoNodeConfig {
     pub allow_v1_fallback: bool,
     /// Whether to disable DNS seeds. Defaults to false.
     pub disable_dns_seeds: bool,
+    /// Node-owned asynchronous verifier. Absent means ordinary synchronous validation.
+    #[cfg(feature = "experimental-script")]
+    pub swift_sync_verifier:
+        Option<std::sync::Arc<dyn floresta_chain::pruned_utreexo::consensus::SwiftSyncVerifier>>,
 }
 
 impl Default for UtreexoNodeConfig {
@@ -84,6 +88,8 @@ impl Default for UtreexoNodeConfig {
             filter_start_height: None,
             user_agent: format!("floresta:{}", env!("CARGO_PKG_VERSION")),
             allow_v1_fallback: true,
+            #[cfg(feature = "experimental-script")]
+            swift_sync_verifier: None,
         }
     }
 }

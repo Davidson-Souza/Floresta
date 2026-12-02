@@ -128,6 +128,69 @@ is available. Already admitted blocks remain reserved and retryable. A real
 network request cannot remain inflight without a peer; `pending_undo` makes this
 condition explicit instead of reporting disconnected assignments as inflight.
 
+### Experimental Rust script validation
+
+The `experimental-script` Cargo feature adds an opt-in Rust Bitcoin Script
+interpreter with CPU UltraFastSecp signature batching. **This is an unaudited
+consensus-critical experiment, not a production validator. Use a separate,
+disposable data directory.** Building the feature alone does not activate it;
+libbitcoinkernel remains the default script validator.
+
+```bash
+cargo build -p florestad --profile release-with-debug --features experimental-script
+./target/release-with-debug/florestad \
+  --experimental-script --assume-valid 0 --no-assume-utreexo --no-backfill \
+  --data-dir /absolute/path/to/disposable-floresta-data
+```
+
+The native dependency needs CMake 3.18 or newer and a C/C++20 toolchain. Its first
+build downloads an exact, SHA256-checked UltraFastSecp source revision; subsequent
+builds reuse CMake's cache. The native shim and guarded upstream compatibility
+patches are documented in `crates/floresta-sigverify`. No GPU runtime is required.
+
+With the flag enabled, Rust handles legacy/P2SH, SegWit-v0, and Taproot input
+authorization. Existing transaction, UTXO, block, and activation rules remain in
+Floresta. Signature outcomes stay deferred through stack moves and duplication;
+operations that need their value, including conditional branches, resolve them
+before execution continues. In full Swift Sync, execution workers return owned
+signature obligations and immediately become available for another block.
+`floresta-node` owns the signature coordinator; neither execution workers nor the
+network event loop wait for final signature results. Ordinary synchronous
+transaction-validation APIs still wait before returning success.
+
+The coordinator reserves at most 64 blocks across execution, submission, and
+pending verification. Exhausted admission pauses new dispatch without blocking
+the event loop. Awaiting-signature blocks still consume the bounded prefetch
+budget, but are neither busy execution workers nor ready-to-execute blocks.
+Backend queue backpressure is handled by the coordinator's dedicated dispatcher.
+
+The first transaction verification failure is reported directly to the node;
+its reservation remains held until outstanding checks drain. Success requires
+every transaction's checks to complete. Only then may the node apply the block's
+aggregate, supply, and accumulator contributions, remove its hints, increment
+validated progress, or finish sync. Session identities reject stale completions
+after an abort or session replacement. No provisional result is accepted as a
+validated block.
+
+An invalid nonempty legacy or SegWit-v0 signature can legitimately produce false:
+`NULLFAIL` is not general block consensus. Multisig therefore preserves ordered
+signature/key matching rather than requiring all candidate pairs to verify.
+Tapscript's mandatory nonempty-signature failure rule is enforced even when its
+result is dropped.
+
+The bounded pool uses at most eight CPU workers, groups up to 1,024 checks per
+native batch, and waits at most 500 microseconds to collect an underfull batch.
+The backend interface permits a future GPU implementation, but only CPU
+verification is implemented. Large Schnorr batches receive deterministic
+individual confirmation after the aggregate check; no probabilistic aggregate
+result alone authorizes a transaction. This extra work means batching does not
+imply a speedup.
+
+Validator selection is immutable and process-wide; embedded nodes in the same
+process must agree. AssumeValid still skips scripts when applicable, so use
+`--assume-valid 0` for this experiment. Switching validators does not revalidate
+previously accepted chainstate.
+
 ## TLS
 
 By default, `florestad` will run an Electrum server without encryption, but you can add TLS encryption to Electrum communication:

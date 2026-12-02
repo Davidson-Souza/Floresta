@@ -1,0 +1,22 @@
+[package]
+name = "floresta-sigverify"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/getfloresta/Floresta"
+description = "Bounded CPU batching for Bitcoin signature verification with UltraFastSecp256k1"
+links = "floresta_ultrafast_secp"
+
+[dependencies]
+getrandom = "=0.3.4"
+parking_lot = "=0.12.5"
+
+[build-dependencies]
+cmake = "=0.1.58"
+
+[dev-dependencies]
+bitcoin = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

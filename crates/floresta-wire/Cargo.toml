@@ -41,6 +41,7 @@ floresta-domain = { workspace = true, features = ["mempool"] }
 floresta-metrics = { workspace = true, optional = true }
 
 [dev-dependencies]
+parking_lot = "=0.12.5"
 tempfile = { workspace = true }
 zstd = { workspace = true }
 derive_more = { version = "=2.1.1", features = ["constructor"] }
@@ -52,6 +53,7 @@ floresta-mempool = { workspace = true }
 default = []
 metrics = ["dep:floresta-metrics"]
 fuzzing = []
+experimental-script = ["floresta-chain/experimental-script"]
 
 [lints]
 workspace = true

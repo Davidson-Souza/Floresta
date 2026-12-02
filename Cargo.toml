@@ -15,6 +15,8 @@ members = [
     "crates/floresta-mempool",
     "crates/floresta-domain",
     "crates/floresta-metrics",
+    "crates/floresta-script",
+    "crates/floresta-sigverify",
 
     # Binaries
     "bin/florestad",
@@ -89,6 +91,8 @@ floresta-wire = { path = "crates/floresta-wire" }
 floresta-mempool = { path = "crates/floresta-mempool" }
 floresta-domain = { path = "crates/floresta-domain" }
 floresta-metrics = { path = "crates/floresta-metrics" }
+floresta-script = { path = "crates/floresta-script" }
+floresta-sigverify = { path = "crates/floresta-sigverify" }
 
 [workspace.lints.clippy]
 unused_async = "deny"

@@ -25,6 +25,7 @@ toml = { workspace = true }
 tracing = { workspace = true }
 zmq = { version = "=0.10.0", optional = true, default-features = false }
 time = { workspace = true }
+parking_lot = { version = "=0.12.5", optional = true }
 
 # Local dependencies
 floresta-chain = { workspace = true, features = ["bitcoinkernel"] }
@@ -37,6 +38,8 @@ floresta-watch-only = { workspace = true }
 floresta-wire = { workspace = true }
 floresta-metrics = { workspace = true, optional = true }
 floresta-rpc = { workspace = true, optional = true, features = ["async"] }
+floresta-script = { workspace = true, optional = true }
+floresta-sigverify = { workspace = true, optional = true }
 
 [dev-dependencies]
 pretty_assertions = { version = "=1.4.1" }
@@ -53,6 +56,7 @@ zmq-server = ["dep:zmq"]
 json-rpc = ["dep:axum", "dep:base64", "dep:rand", "compact-filters", "dep:floresta-rpc"]
 default = ["json-rpc"]
 metrics = ["dep:floresta-metrics", "floresta-wire/metrics", "floresta-chain/metrics"]
+experimental-script = ["floresta-chain/experimental-script", "floresta-wire/experimental-script", "dep:floresta-script", "dep:floresta-sigverify", "dep:parking_lot"]
 
 [lints]
 workspace = true

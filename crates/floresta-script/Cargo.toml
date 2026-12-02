@@ -1,0 +1,19 @@
+[package]
+name = "floresta-script"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors = ["Floresta Developers <contact@getfloresta.org>"]
+description = "Experimental Rust Bitcoin Script interpreter with deferred signature verification"
+repository = "https://github.com/getfloresta/Floresta"
+
+[dependencies]
+bitcoin = { workspace = true, features = ["std"] }
+floresta-sigverify = { path = "../floresta-sigverify" }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

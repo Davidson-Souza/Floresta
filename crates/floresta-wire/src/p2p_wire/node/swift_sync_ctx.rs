@@ -67,6 +67,9 @@ const DEFAULT_WORKERS: usize = 8;
 /// Bounded prefetch backlog, independent of the adaptive network concurrency limit.
 const PREFETCH_BLOCKS: usize = 2_000;
 
+/// Distinguishes late worker/callback messages from a subsequent sync attempt.
+static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// [`SwiftSync`] is a node that downloads and validates the blockchain but skips utreexo
 /// proofs by using SwiftSync.
 ///
@@ -79,6 +82,12 @@ pub struct SwiftSync {
 
     /// Maximum number of concurrent block-validation tasks for this session.
     max_workers: usize,
+
+    session: u64,
+
+    /// Execution slots are free while the node-owned verifier holds these blocks' plans.
+    #[cfg(feature = "experimental-script")]
+    awaiting_signatures: BTreeMap<BlockHash, (u32, InflightBlock)>,
 
     /// Limit on incomplete downloads (body plus required undo), independent of validation.
     download_window: DownloadWindow,
@@ -324,6 +333,14 @@ where
                 .count()
     }
 
+    /// Reservations persist through signature completion without occupying execution slots.
+    fn pending_work(&self) -> usize {
+        let pending = self.unprocessed_blocks();
+        #[cfg(feature = "experimental-script")]
+        let pending = pending + self.context.awaiting_signatures.len();
+        pending
+    }
+
     fn download_headroom(&self) -> usize {
         self.context
             .download_window
@@ -332,7 +349,7 @@ where
             .min(
                 self.context
                     .block_download_window()
-                    .saturating_sub(self.unprocessed_blocks()),
+                    .saturating_sub(self.pending_work()),
             )
     }
 
@@ -396,7 +413,7 @@ where
             }
         }
         if self.last_block_request < self.context.stop_height
-            && self.unprocessed_blocks() >= self.context.block_download_window()
+            && self.pending_work() >= self.context.block_download_window()
             && self.pending_downloads() < self.context.download_window.limit()
         {
             // Only CPU/prefetch backpressure is excluded; missing undo occupies network slots.
@@ -540,6 +557,18 @@ where
         hints: &mut Hintsfile,
     ) -> Result<(), WireError> {
         debug!("processing block {block_hash}");
+        #[cfg(feature = "experimental-script")]
+        let signature_slot = if self.leaf_data_only {
+            match &self.config.swift_sync_verifier {
+                Some(verifier) => match verifier.try_reserve() {
+                    Some(slot) => Some(slot),
+                    None => return Ok(()),
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
         let leaf_data_only = self.leaf_data_only;
         let entry = self
             .blocks
@@ -606,7 +635,50 @@ where
         self.record_worker_occupancy();
 
         let node_sender = self.node_tx.clone();
+        let session = self.context.session;
         tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "experimental-script")]
+            if let Some(slot) = signature_slot {
+                let (inputs, cutoff) = undo.expect("full validation reserves signature capacity");
+                match consensus.prepare_block_swiftsync_full(
+                    &block,
+                    block_height,
+                    &unspent_indexes,
+                    &salt,
+                    inputs,
+                    cutoff,
+                ) {
+                    Ok(prepared) => {
+                        // Publish the state transition before any callback can be enqueued,
+                        // including an empty plan or an immediately completed backend batch.
+                        if node_sender.send(NodeNotification::AwaitingSignatures {
+                            block_hash,
+                            block_height,
+                            session,
+                        }).is_ok() {
+                            slot.submit(prepared, Box::new(move |result| {
+                                let _ = node_sender.send(NodeNotification::FromSignatures {
+                                    result,
+                                    block_hash,
+                                    block_height,
+                                    session,
+                                });
+                            }));
+                        }
+                    }
+                    Err(result) => {
+                        // Release admission before waking the node to dispatch more work.
+                        drop(slot);
+                        let _ = node_sender.send(NodeNotification::FromWorker {
+                            result: Err(result),
+                            block_hash,
+                            block_height,
+                            session,
+                        });
+                    }
+                }
+                return;
+            }
             let result = match undo {
                 Some((inputs, cutoff)) => consensus.process_block_swiftsync_full(
                     &block,
@@ -625,6 +697,7 @@ where
                 result,
                 block_hash,
                 block_height,
+                session,
             });
         });
 
@@ -684,6 +757,7 @@ where
         self.context.stop_height = hints.stop_height();
 
         self.last_block_request = 0;
+        self.context.session = NEXT_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.context.processed_blocks = 0;
         self.context.download_window = DownloadWindow::default();
         self.context.download_backpressured = false;
@@ -742,6 +816,8 @@ where
 
         // Release pending accumulator updates when SwiftSync stops or aborts.
         self.context.stump_updater = None;
+        #[cfg(feature = "experimental-script")]
+        self.context.awaiting_signatures.clear();
 
         // Ordinary proof sync needs witnesses, including after aborting or stopping SwiftSync.
         self.witness_mode = WitnessMode::Full;
@@ -1282,8 +1358,48 @@ where
                 result,
                 block_hash,
                 block_height,
+                session,
             } => {
+                if session != self.context.session {
+                    return Ok(());
+                }
                 self.handle_worker_notification(result, block_hash, block_height, hints)?;
+                self.pump_swiftsync(hints)?;
+            }
+            #[cfg(feature = "experimental-script")]
+            NodeNotification::AwaitingSignatures {
+                block_hash,
+                block_height,
+                session,
+            } => {
+                if session != self.context.session || self.was_aborted() {
+                    return Ok(());
+                }
+                if let Some(block) = self.blocks.remove(&block_hash) {
+                    self.record_execution_finished(&block);
+                    self.context.awaiting_signatures.insert(block_hash, (block_height, block));
+                    self.record_worker_occupancy();
+                }
+                self.pump_swiftsync(hints)?;
+            }
+            #[cfg(feature = "experimental-script")]
+            NodeNotification::FromSignatures {
+                result,
+                block_hash,
+                block_height,
+                session,
+            } => {
+                if session != self.context.session || self.was_aborted() {
+                    return Ok(());
+                }
+                let Some((height, block)) = self.context.awaiting_signatures.remove(&block_hash) else {
+                    return Ok(());
+                };
+                if height != block_height {
+                    self.context.abort_height = Some(height);
+                    return Ok(());
+                }
+                self.finish_worker_block(result, block_hash, height, block, hints)?;
                 self.pump_swiftsync(hints)?;
             }
         }
@@ -1310,15 +1426,29 @@ where
             .ok_or(WireError::BlockNotFound)?;
         self.record_worker_occupancy();
 
+        self.record_execution_finished(&block);
+        self.finish_worker_block(result, block_hash, height, block, hints)
+    }
+
+    fn record_execution_finished(&mut self, block: &InflightBlock) {
         if let Some(start) = block.processing_since {
-            // Includes worker dispatch/execution and result-queue delay, not pure CPU time.
             let elapsed = start.elapsed();
             let diagnostics = &mut self.context.diagnostics;
             diagnostics.worker_results += 1;
             diagnostics.worker_turnaround += elapsed;
             diagnostics.max_worker_turnaround = diagnostics.max_worker_turnaround.max(elapsed);
         }
+    }
 
+    /// Only final successful validation can publish a block's provisional contributions.
+    fn finish_worker_block(
+        &mut self,
+        result: WorkerResult,
+        block_hash: BlockHash,
+        height: u32,
+        block: InflightBlock,
+        hints: &mut Hintsfile,
+    ) -> Result<(), WireError> {
         match result {
             Ok(SwiftSyncDelta {
                 aggregator_delta,
@@ -2015,6 +2145,230 @@ mod tests {
         assert_eq!(node.chain.get_best_block().unwrap(), (1, hash));
         assert_eq!(node.chain.get_validation_index().unwrap(), 0);
         assert_eq!(node.chain.get_acc().leaves, 0);
+    }
+
+    #[cfg(feature = "experimental-script")]
+    mod asynchronous_signatures {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        use floresta_chain::pruned_utreexo::consensus::PreparedSwiftSyncBlock;
+        use floresta_chain::pruned_utreexo::consensus::SwiftSyncVerificationSlot;
+        use floresta_chain::pruned_utreexo::consensus::SwiftSyncVerifier;
+        use parking_lot::Mutex;
+
+        use super::*;
+
+        type Completion = Box<dyn FnOnce(WorkerResult) + Send>;
+
+        #[derive(Default)]
+        struct DelayedState {
+            reserved: AtomicUsize,
+            pending: Mutex<Vec<(PreparedSwiftSyncBlock, Completion)>>,
+        }
+
+        #[derive(Default)]
+        struct DelayedVerifier(Arc<DelayedState>);
+
+        impl std::fmt::Debug for DelayedVerifier {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("DelayedVerifier")
+            }
+        }
+
+        struct Slot(Arc<DelayedState>);
+
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                self.0.reserved.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+
+        impl SwiftSyncVerifier for DelayedVerifier {
+            fn try_reserve(&self) -> Option<Box<dyn SwiftSyncVerificationSlot>> {
+                let counter = &self.0.reserved;
+                let mut count = counter.load(Ordering::Acquire);
+                loop {
+                    if count >= 2 {
+                        return None;
+                    }
+                    match counter.compare_exchange_weak(
+                        count,
+                        count + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(actual) => count = actual,
+                    }
+                }
+                Some(Box::new(Slot(self.0.clone())))
+            }
+        }
+
+        impl SwiftSyncVerificationSlot for Slot {
+            fn submit(self: Box<Self>, block: PreparedSwiftSyncBlock, completion: Completion) {
+                let state = self.0.clone();
+                state.pending.lock().push((
+                    block,
+                    Box::new(move |result| {
+                        drop(self);
+                        completion(result);
+                    }),
+                ));
+            }
+        }
+
+        async fn wait_pending(verifier: &DelayedVerifier, count: usize) {
+            timeout(Duration::from_secs(10), async {
+                while verifier.0.pending.lock().len() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        async fn next_message(node: &mut TestNode) -> NodeNotification {
+            timeout(Duration::from_secs(10), node.node_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
+        /// A held signature backend must not pin the only execution worker. Admission stays
+        /// bounded, out-of-order success commits only its own hints, and invalid signatures
+        /// reach the node without authenticating undo or invalidating chain headers.
+        #[tokio::test]
+        async fn delayed_signatures_release_workers_and_report_failure_to_node() {
+            let (mut node, _requests, dir) = node_with_blocks(3);
+            let verifier = Arc::new(DelayedVerifier::default());
+            node.config.swift_sync_verifier = Some(verifier.clone());
+            node.leaf_data_only = true;
+            node.context.max_workers = 1;
+            node.context.stop_height = 3;
+            node.last_block_request = 3;
+            node.context.session = 42;
+            node.context.salt = Arc::new(SipHashKeys::new(1, 2, 3, 4));
+            node.context.stump_updater = Some(StumpUpdater::spawn(Stump::new(), 0, 3));
+            let path = dir.path().join("async.hints");
+            let mut builder = HintsfileBuilder::new(File::create(&path).unwrap())
+                .initialize(3)
+                .unwrap();
+            for _ in 0..3 {
+                builder.append(EliasFano::compress(&[0])).unwrap();
+            }
+            builder.finish().unwrap();
+            let mut hints = Hintsfile::from_reader(&mut File::open(path).unwrap()).unwrap();
+            for hex in include_str!("../../../../floresta-chain/testdata/mainnet_blocks.txt")
+                .lines()
+                .skip(1)
+                .take(3)
+            {
+                let block: Block = deserialize_hex(hex).unwrap();
+                node.blocks.insert(
+                    block.block_hash(),
+                    InflightBlock {
+                        peer: 0,
+                        block: Some(Arc::new(block)),
+                        aux_data: BlockAuxData::Ready((
+                            Vec::new(),
+                            rustreexo::proof::Proof::default(),
+                            0,
+                        )),
+                        processing_since: None,
+                    },
+                );
+            }
+            node.pump_swiftsync(&mut hints).unwrap();
+            let mut executed = Vec::new();
+            for _ in 0..2 {
+                let message = next_message(&mut node).await;
+                let NodeNotification::AwaitingSignatures {
+                    block_hash,
+                    block_height,
+                    ..
+                } = &message
+                else {
+                    panic!("execution must return before signature completion: {message:?}");
+                };
+                executed.push((*block_hash, *block_height));
+                // Fix submission order without releasing any verification callback.
+                wait_pending(&verifier, executed.len()).await;
+                node.handle_message(message, &mut hints).await.unwrap();
+            }
+            wait_pending(&verifier, 2).await;
+            assert_eq!(node.busy_workers(), 0);
+            assert_eq!(node.queued_blocks(), 1);
+            assert_eq!(node.context.awaiting_signatures.len(), 2);
+            assert_eq!(node.pending_work(), 3);
+            assert_eq!(node.context.processed_blocks, 0);
+            assert_eq!(node.context.supply, Amount::ZERO);
+            assert_eq!(node.chain.get_validation_index().unwrap(), 0);
+            for height in 1..=3 {
+                assert!(hints.indices_at_height(height).is_some());
+            }
+
+            // Complete the second block first. Its callback frees admission and wakes the
+            // node, which immediately gives the idle worker the third block.
+            let (prepared, complete) = verifier.0.pending.lock().remove(1);
+            let (delta, plans) = prepared.into_parts();
+            assert!(plans.is_empty()); // These early historical blocks are coinbase-only.
+            complete(Ok(delta));
+            let message = next_message(&mut node).await;
+            node.handle_message(message, &mut hints).await.unwrap();
+            assert_eq!(node.context.processed_blocks, 1);
+            assert!(hints.indices_at_height(executed[0].1).is_some());
+            assert!(hints.indices_at_height(executed[1].1).is_none());
+            assert_eq!(node.busy_workers(), 1);
+            let execution = next_message(&mut node).await;
+            assert!(matches!(
+                execution,
+                NodeNotification::AwaitingSignatures { .. }
+            ));
+            // Queue a completion before handling its execution notification: sender ordering
+            // must still establish awaiting-signatures before the node handles the result.
+            wait_pending(&verifier, 2).await;
+            let (prepared, complete) = verifier.0.pending.lock().remove(1);
+            let (delta, _) = prepared.into_parts();
+            complete(Ok(delta));
+            node.handle_message(execution, &mut hints).await.unwrap();
+            let message = next_message(&mut node).await;
+            node.handle_message(message, &mut hints).await.unwrap();
+            assert_eq!(node.context.processed_blocks, 2);
+
+            let (_, complete) = verifier.0.pending.lock().remove(0);
+            complete(Err(BlockchainError::BlockValidation(
+                BlockValidationErrors::ScriptError,
+            )));
+            let message = next_message(&mut node).await;
+            node.handle_message(message, &mut hints).await.unwrap();
+            assert!(node.was_aborted());
+            assert_eq!(node.context.processed_blocks, 2);
+            assert!(hints.indices_at_height(executed[0].1).is_some());
+            assert_eq!(node.chain.get_best_block().unwrap().0, 3);
+            assert_eq!(node.chain.get_validation_index().unwrap(), 0);
+            assert_eq!(node.chain.get_acc().leaves, 0);
+            assert_eq!(verifier.0.reserved.load(Ordering::Acquire), 0);
+
+            // Late failure from an older session must not abort a fresh attempt.
+            node.context.abort_height = None;
+            node.context.session = 43;
+            node.handle_message(
+                NodeNotification::FromSignatures {
+                    result: Err(BlockchainError::BlockValidation(
+                        BlockValidationErrors::ScriptError,
+                    )),
+                    block_hash: executed[0].0,
+                    block_height: executed[0].1,
+                    session: 42,
+                },
+                &mut hints,
+            )
+            .await
+            .unwrap();
+            assert!(!node.was_aborted());
+        }
     }
 
     type TestNode = UtreexoNode<Arc<ChainState<FlatChainStore>>, SwiftSync>;

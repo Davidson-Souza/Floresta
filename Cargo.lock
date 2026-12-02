@@ -983,6 +983,8 @@ dependencies = [
  "criterion",
  "floresta-common 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "floresta-metrics",
+ "floresta-script",
+ "floresta-sigverify",
  "hex",
  "lru",
  "memmap2",
@@ -1124,10 +1126,13 @@ dependencies = [
  "floresta-mempool",
  "floresta-metrics",
  "floresta-rpc",
+ "floresta-script",
+ "floresta-sigverify",
  "floresta-watch-only",
  "floresta-wire",
  "libc",
  "miniscript",
+ "parking_lot 0.12.5",
  "pretty_assertions",
  "rand 0.10.2",
  "rcgen",
@@ -1168,6 +1173,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "floresta-script"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "floresta-sigverify",
+ "serde_json",
+]
+
+[[package]]
+name = "floresta-sigverify"
+version = "0.1.0"
+dependencies = [
+ "bitcoin",
+ "cmake",
+ "getrandom 0.3.4",
+ "parking_lot 0.12.5",
+]
+
+[[package]]
 name = "floresta-watch-only"
 version = "0.6.0"
 dependencies = [
@@ -1199,6 +1223,7 @@ dependencies = [
  "floresta-mempool",
  "floresta-metrics",
  "hintsfile",
+ "parking_lot 0.12.5",
  "rand 0.10.2",
  "rustls",
  "rustreexo",

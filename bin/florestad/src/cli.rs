@@ -98,6 +98,14 @@ pub struct Cli {
     /// - `--assume-valid 0`: disable assume-valid and verify all scripts from genesis
     pub assume_valid: AssumeValidArg,
 
+    #[cfg(feature = "experimental-script")]
+    #[arg(long)]
+    /// Replace libbitcoinkernel script validation with experimental Rust/UltraFastSecp validation.
+    ///
+    /// Consensus-critical experiment: use a disposable data directory.
+    /// Use --assume-valid 0 to exercise script validation from genesis.
+    pub experimental_script: bool,
+
     #[arg(long, short, value_name = "address[:<port>]")]
     /// An address for the ZeroMQ server to listen to
     ///

@@ -965,6 +965,9 @@ where
                     msg @ NodeNotification::FromWorker { .. } => {
                         error!("Received a notification from the worker thread {msg:?}");
                     }
+                    #[cfg(feature = "experimental-script")]
+                    NodeNotification::AwaitingSignatures { .. }
+                    | NodeNotification::FromSignatures { .. } => {}
                 }
             }
 
@@ -1016,6 +1019,9 @@ where
             msg @ NodeNotification::FromWorker { .. } => {
                 error!("Received a notification from the worker thread {msg:?}");
             }
+            #[cfg(feature = "experimental-script")]
+            NodeNotification::AwaitingSignatures { .. }
+            | NodeNotification::FromSignatures { .. } => {}
         }
         Ok(())
     }

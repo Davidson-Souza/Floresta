@@ -86,6 +86,22 @@ pub enum NodeNotification {
         result: WorkerResult,
         block_hash: BlockHash,
         block_height: u32,
+        session: u64,
+    },
+    /// Execution has finished; the node-owned coordinator now owns signature verification.
+    #[cfg(feature = "experimental-script")]
+    AwaitingSignatures {
+        block_hash: BlockHash,
+        block_height: u32,
+        session: u64,
+    },
+    /// Final verification notification from the node-owned signature coordinator.
+    #[cfg(feature = "experimental-script")]
+    FromSignatures {
+        result: WorkerResult,
+        block_hash: BlockHash,
+        block_height: u32,
+        session: u64,
     },
 }
 

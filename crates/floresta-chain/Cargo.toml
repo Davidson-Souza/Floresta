@@ -36,6 +36,8 @@ twox-hash = { version = "=2.1.2", default-features = false, features = ["xxhash3
 # Local dependencies
 floresta-common = { version = "=1.0.0", default-features = false }
 floresta-metrics = { workspace = true, optional = true }
+floresta-script = { workspace = true, optional = true }
+floresta-sigverify = { workspace = true, optional = true }
 
 [target.'cfg(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
 bitcoin_hashes = { workspace = true, features = ["cpufeatures"] }
@@ -57,6 +59,7 @@ zstd = { workspace = true }
 default = ["std"]
 std = ["bitcoin/std", "floresta-common/std", "rustreexo/std"]
 bitcoinkernel = ["std", "dep:bitcoinkernel"]
+experimental-script = ["bitcoinkernel", "dep:floresta-script", "dep:floresta-sigverify"]
 metrics = ["std", "dep:floresta-metrics"]
 test-utils = ["dep:serde"]
 flat-chainstore = ["std", "dep:memmap2", "dep:lru", "dep:twox-hash"]

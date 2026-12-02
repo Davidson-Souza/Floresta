@@ -248,3 +248,89 @@ fn verify_tx_invalid() {
         }
     }
 }
+
+/// Compare actual script decisions, including invalid signatures and historical flag combinations,
+/// without changing the process-wide validator used by the other transaction tests.
+#[cfg(feature = "experimental-script")]
+#[test]
+fn experimental_script_matches_kernel_transaction_vectors() {
+    let verifier = floresta_sigverify::BatchVerifier::new().unwrap();
+    for (data, valid_vectors) in [
+        (
+            include_str!("../testdata/bitcoin-core/data/tx_valid.json"),
+            true,
+        ),
+        (
+            include_str!("../testdata/bitcoin-core/data/tx_invalid.json"),
+            false,
+        ),
+    ] {
+        for ((tx, coins, declared_flags), raw) in parse::test_vectors(data) {
+            if tx.is_coinbase() {
+                continue;
+            }
+            // Missing inputs are transaction-level failures, not Script interpreter cases.
+            let Some(prevouts) = tx
+                .input
+                .iter()
+                .map(|input| coins.get(&input.previous_output).map(|coin| &coin.txout))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let serialized = bitcoin::consensus::serialize(&tx);
+            let kernel_tx = bitcoinkernel::Transaction::try_from(serialized.as_slice()).unwrap();
+            let scripts = prevouts
+                .iter()
+                .map(|out| {
+                    bitcoinkernel::ScriptPubkey::try_from(out.script_pubkey.as_bytes()).unwrap()
+                })
+                .collect::<Vec<_>>();
+            let kernel_prevouts = scripts
+                .iter()
+                .zip(&prevouts)
+                .map(|(script, out)| bitcoinkernel::TxOut::new(script, out.value.to_sat() as i64))
+                .collect::<Vec<_>>();
+            let precomputed =
+                bitcoinkernel::PrecomputedTransactionData::new(&kernel_tx, &kernel_prevouts)
+                    .unwrap();
+            let base_flags = if valid_vectors {
+                VERIFY_ALL & !declared_flags
+            } else {
+                declared_flags & VERIFY_ALL
+            };
+            let mut flag_sets = vec![0, base_flags, VERIFY_ALL];
+            for bit in (0..VERIFY_FLAGS_COUNT).map(|i| 1 << i) {
+                if VERIFY_ALL & bit != 0 {
+                    flag_sets.push(trim_flags(VERIFY_ALL & !bit));
+                }
+            }
+            flag_sets.sort_unstable();
+            flag_sets.dedup();
+            for flags in flag_sets {
+                let reference =
+                    scripts
+                        .iter()
+                        .zip(&prevouts)
+                        .enumerate()
+                        .all(|(index, (script, out))| {
+                            bitcoinkernel::verify(
+                                script,
+                                Some(out.value.to_sat() as i64),
+                                &kernel_tx,
+                                index,
+                                Some(flags),
+                                &precomputed,
+                            )
+                            .is_ok()
+                        });
+                let actual = floresta_script::verify_transaction(&tx, &prevouts, flags, &verifier);
+                assert_eq!(
+                    actual.is_ok(),
+                    reference,
+                    "experimental interpreter differs from kernel: flags={flags:#x}, result={actual:?}, vector={raw}"
+                );
+            }
+        }
+    }
+}

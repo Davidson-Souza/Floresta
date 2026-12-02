@@ -6,6 +6,8 @@
 //! We use this to avoid code reuse among the different implementations of the chainstate.
 
 extern crate alloc;
+#[cfg(feature = "experimental-script")]
+extern crate std;
 
 use bitcoin::Amount;
 use bitcoin::Block;
@@ -49,6 +51,40 @@ use crate::extensions::TransactionExt;
 use crate::pruned_utreexo::utxo_data::UtxoData;
 use crate::swift_sync_agg::SipHashKeys;
 use crate::swift_sync_agg::TxidHashMidstate;
+
+#[cfg(feature = "experimental-script")]
+static EXPERIMENTAL_SCRIPT: std::sync::OnceLock<Option<floresta_sigverify::BatchVerifier>> =
+    std::sync::OnceLock::new();
+
+/// Selects the process-wide script validator before starting any chain workers.
+///
+/// This experimental choice is immutable: multiple nodes in one process must agree.
+/// Without explicit initialization, validation continues to use libbitcoinkernel.
+#[cfg(feature = "experimental-script")]
+pub fn configure_experimental_script_validation(enabled: bool) -> Result<(), String> {
+    if let Some(current) = EXPERIMENTAL_SCRIPT.get() {
+        return if current.is_some() == enabled {
+            Ok(())
+        } else {
+            Err("script validator already configured differently in this process".into())
+        };
+    }
+    let verifier = if enabled {
+        Some(floresta_sigverify::BatchVerifier::new().map_err(|err| err.to_string())?)
+    } else {
+        None
+    };
+    if EXPERIMENTAL_SCRIPT.set(verifier).is_err() {
+        return configure_experimental_script_validation(enabled);
+    }
+    Ok(())
+}
+
+/// Returns the process-wide verifier only when experimental validation was opted into.
+#[cfg(feature = "experimental-script")]
+pub fn experimental_script_verifier() -> Option<&'static floresta_sigverify::BatchVerifier> {
+    EXPERIMENTAL_SCRIPT.get().and_then(Option::as_ref)
+}
 
 /// Maximum halving count before the subsidy shift exceeds a `u64`.
 const MAX_SUBSIDY_HALVINGS: u32 = u64::BITS;
@@ -97,6 +133,50 @@ pub struct SwiftSyncDelta {
     pub aggregator_delta: SwiftSyncAgg,
     pub unspent_amount: Amount,
     pub utreexo_adds: Vec<BitcoinNodeHash>,
+}
+
+/// A locally checked SwiftSync block whose deferred signature checks are not yet complete.
+///
+/// The delta must not be committed until every pending verification succeeds.
+#[cfg(feature = "experimental-script")]
+#[derive(Debug)]
+pub struct PreparedSwiftSyncBlock {
+    delta: SwiftSyncDelta,
+    scripts: Vec<(Txid, floresta_script::PendingScriptVerification)>,
+}
+
+#[cfg(feature = "experimental-script")]
+impl PreparedSwiftSyncBlock {
+    /// Transfers the delta and transaction-tagged signature work to the coordinator.
+    pub fn into_parts(
+        self,
+    ) -> (
+        SwiftSyncDelta,
+        Vec<(Txid, floresta_script::PendingScriptVerification)>,
+    ) {
+        (self.delta, self.scripts)
+    }
+}
+
+/// Nonblocking admission to an asynchronous signature coordinator.
+#[cfg(feature = "experimental-script")]
+pub trait SwiftSyncVerifier: core::fmt::Debug + Send + Sync {
+    /// Reserves capacity before script preparation, or returns `None` when full or closed.
+    /// This must not block on queue capacity or cryptographic verification.
+    fn try_reserve(&self) -> Option<Box<dyn SwiftSyncVerificationSlot>>;
+}
+
+/// An owned coordinator reservation. Dropping an unused slot releases its capacity.
+#[cfg(feature = "experimental-script")]
+pub trait SwiftSyncVerificationSlot: Send {
+    /// Enqueues work without blocking or executing cryptographic checks on the caller.
+    /// Capacity is guaranteed by the reservation. The callback must run exactly once,
+    /// after all checks finish or fail, including if the coordinator shuts down.
+    fn submit(
+        self: Box<Self>,
+        block: PreparedSwiftSyncBlock,
+        completion: Box<dyn FnOnce(Result<SwiftSyncDelta, BlockchainError>) + Send>,
+    );
 }
 
 /// This struct contains all the information and methods needed to validate a block,
@@ -260,11 +340,33 @@ impl Consensus {
     pub fn verify_block_transactions(
         height: u32,
         lock_time_cutoff: LockTimeCutoff,
-        mut utxos: HashMap<OutPoint, UtxoData>,
+        utxos: HashMap<OutPoint, UtxoData>,
         transactions: &[Transaction],
         subsidy: Amount,
         verify_script: bool,
         flags: u32,
+    ) -> Result<(), BlockchainError> {
+        Self::verify_block_transactions_with(
+            height,
+            lock_time_cutoff,
+            utxos,
+            transactions,
+            subsidy,
+            flags,
+            &mut |transaction, spent_utxos, flags| {
+                Self::verify_scripts_if_enabled(transaction, spent_utxos, verify_script, flags)
+            },
+        )
+    }
+
+    fn verify_block_transactions_with(
+        height: u32,
+        lock_time_cutoff: LockTimeCutoff,
+        mut utxos: HashMap<OutPoint, UtxoData>,
+        transactions: &[Transaction],
+        subsidy: Amount,
+        flags: u32,
+        scripts: &mut impl FnMut(&Transaction, &[UtxoData], u32) -> Result<(), BlockchainError>,
     ) -> Result<(), BlockchainError> {
         // Blocks must contain at least one transaction (i.e., the coinbase)
         if transactions.is_empty() {
@@ -295,13 +397,13 @@ impl Consensus {
                 Self::verify_coinbase(transaction)?;
             } else {
                 // Actually verify the transaction
-                let (in_value, out_value) = Self::verify_transaction(
+                let (in_value, out_value) = Self::verify_transaction_with(
                     transaction,
                     &mut utxos,
                     height,
                     lock_time_cutoff,
-                    verify_script,
                     flags,
+                    scripts,
                 )?;
 
                 // Fee is the difference between inputs and outputs. In the above function call we
@@ -490,6 +592,26 @@ impl Consensus {
         _verify_script: bool,
         _flags: u32,
     ) -> Result<(Amount, Amount), BlockchainError> {
+        Self::verify_transaction_with(
+            transaction,
+            utxos,
+            height,
+            lock_time_cutoff,
+            _flags,
+            &mut |transaction, spent_utxos, flags| {
+                Self::verify_scripts_if_enabled(transaction, spent_utxos, _verify_script, flags)
+            },
+        )
+    }
+
+    fn verify_transaction_with(
+        transaction: &Transaction,
+        utxos: &mut HashMap<OutPoint, UtxoData>,
+        height: u32,
+        lock_time_cutoff: LockTimeCutoff,
+        flags: u32,
+        scripts: &mut impl FnMut(&Transaction, &[UtxoData], u32) -> Result<(), BlockchainError>,
+    ) -> Result<(Amount, Amount), BlockchainError> {
         let txid = || transaction.compute_txid();
 
         let out_value = Self::check_transaction_context_free(transaction)?;
@@ -546,13 +668,22 @@ impl Consensus {
             Err(tx_err!(txid, NotEnoughMoney))?;
         }
 
-        // Verify the tx script
-        #[cfg(feature = "bitcoinkernel")]
-        if _verify_script {
-            Self::verify_input_scripts(transaction, &spent_utxos, _flags)?;
-        }
+        scripts(transaction, &spent_utxos, flags)?;
 
         Ok((in_value, out_value))
+    }
+
+    fn verify_scripts_if_enabled(
+        _transaction: &Transaction,
+        _spent_utxos: &[UtxoData],
+        _verify_script: bool,
+        _flags: u32,
+    ) -> Result<(), BlockchainError> {
+        #[cfg(feature = "bitcoinkernel")]
+        if _verify_script {
+            Self::verify_input_scripts(_transaction, _spent_utxos, _flags)?;
+        }
+        Ok(())
     }
 
     #[cfg(feature = "bitcoinkernel")]
@@ -562,6 +693,24 @@ impl Consensus {
         spent_utxos: &[UtxoData],
         flags: ScriptVerificationFlags,
     ) -> Result<(), BlockchainError> {
+        #[cfg(feature = "experimental-script")]
+        if let Some(verifier) = experimental_script_verifier() {
+            let prevouts = spent_utxos
+                .iter()
+                .map(|utxo| &utxo.txout)
+                .collect::<Vec<_>>();
+            floresta_script::verify_transaction(transaction, &prevouts, flags, verifier).map_err(
+                |err| {
+                    tx_err!(
+                        || transaction.compute_txid(),
+                        ScriptValidationError,
+                        err.to_string()
+                    )
+                },
+            )?;
+            return Ok(());
+        }
+
         let tx = serialize(&transaction);
         let txid = || transaction.compute_txid();
 
@@ -793,8 +942,75 @@ impl Consensus {
         height: u32,
         unspent_indexes: &HashSet<u32>,
         salt: &SipHashKeys,
+        inputs: HashMap<OutPoint, UtxoData>,
+        lock_time_cutoff: LockTimeCutoff,
+    ) -> Result<SwiftSyncDelta, BlockchainError> {
+        self.process_block_swiftsync_full_with(
+            (block, height),
+            unspent_indexes,
+            salt,
+            inputs,
+            lock_time_cutoff,
+            &mut |transaction, spent_utxos, flags| {
+                Self::verify_scripts_if_enabled(transaction, spent_utxos, true, flags)
+            },
+        )
+    }
+
+    /// Validates a full SwiftSync block while deferring branch-independent signature checks.
+    ///
+    /// Script execution and checks needed to resolve script branches finish before returning.
+    /// The returned delta is provisional until all pending checks succeed. Without explicit
+    /// experimental opt-in, this uses synchronous validation and returns no pending checks.
+    #[cfg(feature = "experimental-script")]
+    pub fn prepare_block_swiftsync_full(
+        &self,
+        block: &Block,
+        height: u32,
+        unspent_indexes: &HashSet<u32>,
+        salt: &SipHashKeys,
+        inputs: HashMap<OutPoint, UtxoData>,
+        lock_time_cutoff: LockTimeCutoff,
+    ) -> Result<PreparedSwiftSyncBlock, BlockchainError> {
+        let mut scripts = Vec::with_capacity(block.txdata.len().saturating_sub(1));
+        let delta = self.process_block_swiftsync_full_with(
+            (block, height),
+            unspent_indexes,
+            salt,
+            inputs,
+            lock_time_cutoff,
+            &mut |transaction, spent_utxos, flags| {
+                if let Some(verifier) = experimental_script_verifier() {
+                    let prevouts = spent_utxos
+                        .iter()
+                        .map(|utxo| &utxo.txout)
+                        .collect::<Vec<_>>();
+                    let txid = transaction.compute_txid();
+                    let pending = floresta_script::prepare_transaction(
+                        transaction,
+                        &prevouts,
+                        flags,
+                        verifier,
+                    )
+                    .map_err(|err| tx_err!(|| txid, ScriptValidationError, err.to_string()))?;
+                    scripts.push((txid, pending));
+                    Ok(())
+                } else {
+                    Self::verify_scripts_if_enabled(transaction, spent_utxos, true, flags)
+                }
+            },
+        )?;
+        Ok(PreparedSwiftSyncBlock { delta, scripts })
+    }
+
+    fn process_block_swiftsync_full_with(
+        &self,
+        (block, height): (&Block, u32),
+        unspent_indexes: &HashSet<u32>,
+        salt: &SipHashKeys,
         mut inputs: HashMap<OutPoint, UtxoData>,
         lock_time_cutoff: LockTimeCutoff,
+        scripts: &mut impl FnMut(&Transaction, &[UtxoData], u32) -> Result<(), BlockchainError>,
     ) -> Result<SwiftSyncDelta, BlockchainError> {
         let txids = self.check_block(block, height)?;
         let transactions: HashMap<_, _> = txids
@@ -869,14 +1085,14 @@ impl Consensus {
             .get_validation_flags(height, block.block_hash());
         #[cfg(not(feature = "bitcoinkernel"))]
         let flags = self.parameters.get_sigop_flags(block.block_hash());
-        Self::verify_block_transactions(
+        Self::verify_block_transactions_with(
             height,
             lock_time_cutoff,
             inputs,
             &block.txdata,
             self.get_subsidy(height),
-            true,
             flags,
+            scripts,
         )?;
         let utreexo_adds = udata::proof_util::get_block_adds_from_hints(
             block,
@@ -3118,5 +3334,87 @@ mod tests {
         assert_eq!(consensus.max_supply_at_height(13_444_444), max_coins);
         assert_eq!(consensus.max_supply_at_height(1_300_440_000), max_coins);
         assert_eq!(consensus.max_supply_at_height(u32::MAX - 1), max_coins);
+    }
+}
+
+#[cfg(all(test, feature = "experimental-script"))]
+mod prepared_swiftsync_tests {
+    use super::*;
+
+    #[test]
+    fn preparation_defers_bad_signatures_but_synchronous_validation_rejects_them() {
+        configure_experimental_script_validation(true).unwrap();
+        let verifier = experimental_script_verifier().unwrap();
+        let blocks: Vec<Block> = include_str!("../../testdata/mainnet_blocks.txt")
+            .lines()
+            .map(|block| bitcoin::consensus::encode::deserialize_hex(block).unwrap())
+            .collect();
+        let consensus = Consensus::from(Network::Bitcoin);
+        let created = &blocks[9].txdata[0];
+        let inputs = HashMap::from([(
+            OutPoint::new(created.compute_txid(), 0),
+            UtxoData {
+                txout: created.output[0].clone(),
+                creation_height: 9,
+                creation_time: 0,
+                is_coinbase: true,
+            },
+        )]);
+        let salt = SipHashKeys::new(1, 2, 3, 4);
+        let unspent = HashSet::from([0, 1, 2]);
+        let mut block = blocks[170].clone();
+        let cutoff = LockTimeCutoff::HeaderTime(block.header.time);
+        let synchronous = consensus
+            .process_block_swiftsync_full(&block, 170, &unspent, &salt, inputs.clone(), cutoff)
+            .unwrap();
+        let prepared = consensus
+            .prepare_block_swiftsync_full(&block, 170, &unspent, &salt, inputs.clone(), cutoff)
+            .unwrap();
+        let (delta, pending) = prepared.into_parts();
+        let mut expected = SwiftSyncAgg::zero();
+        expected.add_utxo(
+            &salt,
+            &OutPoint::new(created.compute_txid(), 0),
+            &created.output[0],
+            9,
+            true,
+        );
+        assert!((delta.aggregator_delta + expected).is_zero());
+        assert!((synchronous.aggregator_delta + expected).is_zero());
+        assert_eq!(delta.unspent_amount, synchronous.unspent_amount);
+        assert_eq!(delta.utreexo_adds, synchronous.utreexo_adds);
+        assert_eq!(pending.len(), 1);
+        for (txid, verification) in pending {
+            assert_eq!(txid, block.txdata[1].compute_txid());
+            verification.verify(verifier).unwrap();
+        }
+
+        // Preserve script execution and monetary validity, but change the signed message.
+        block.txdata[1].output[0].value -= Amount::ONE_SAT;
+        block.header.merkle_root = block.compute_merkle_root().unwrap();
+        let error = consensus
+            .process_block_swiftsync_full(&block, 170, &unspent, &salt, inputs.clone(), cutoff)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            BlockchainError::TransactionError(TransactionError {
+                error: BlockValidationErrors::ScriptValidationError(_),
+                ..
+            })
+        ));
+        let (_, pending) = consensus
+            .prepare_block_swiftsync_full(&block, 170, &unspent, &salt, inputs, cutoff)
+            .unwrap()
+            .into_parts();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending
+                .into_iter()
+                .next()
+                .unwrap()
+                .1
+                .verify(verifier)
+                .is_err()
+        );
     }
 }

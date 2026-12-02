@@ -102,6 +102,10 @@ pub struct Config {
     /// software, the hardcoded boundary is assumed to be correct.
     pub assume_valid: AssumeValidArg,
 
+    /// Opt into the process-wide experimental Rust/UltraFastSecp script validator.
+    #[cfg(feature = "experimental-script")]
+    pub experimental_script: bool,
+
     /// A vector of xpubs to cache
     ///
     /// This is a list of SLIP-132-encoded extended public key that we should add to our Watch-only
@@ -270,6 +274,8 @@ impl Config {
             disable_dns_seeds: false,
             datadir: datadir.as_ref().into(),
             assume_valid: AssumeValidArg::Hardcoded,
+            #[cfg(feature = "experimental-script")]
+            experimental_script: false,
             wallet_xpub: None,
             wallet_descriptor: None,
             config_file: None,
@@ -436,6 +442,19 @@ impl Florestad {
     /// Returns an error if the data directory is invalid or if a required database, service,
     /// listener or TLS configuration cannot be initialized.
     pub async fn start(&self) -> Result<(), FlorestadError> {
+        #[cfg(feature = "experimental-script")]
+        {
+            floresta_chain::pruned_utreexo::consensus::configure_experimental_script_validation(
+                self.config.experimental_script,
+            )
+            .map_err(FlorestadError::ExperimentalScript)?;
+            if self.config.experimental_script {
+                warn!(
+                    "EXPERIMENTAL script validator enabled: Rust interpreter with CPU UltraFastSecp batches; libbitcoinkernel is not checking scripts"
+                );
+            }
+        }
+
         let datadir: &Path = self.config.datadir.as_ref();
 
         // Check that the directory exists and is writable
@@ -485,6 +504,26 @@ impl Florestad {
             .map(|addr| Self::resolve_hostname(addr, 9050))
             .transpose()?;
 
+        #[cfg(feature = "experimental-script")]
+        let swift_sync_verifier = if self.config.experimental_script {
+            let verifier =
+                floresta_chain::pruned_utreexo::consensus::experimental_script_verifier()
+                    .ok_or_else(|| {
+                        FlorestadError::ExperimentalScript(
+                            "experimental script verifier was not initialized".into(),
+                        )
+                    })?;
+            Some(Arc::new(
+                crate::swift_sync_verifier::SignatureCoordinator::new(verifier)
+                    .map_err(|error| FlorestadError::ExperimentalScript(error.to_string()))?,
+            )
+                as Arc<
+                    dyn floresta_chain::pruned_utreexo::consensus::SwiftSyncVerifier,
+                >)
+        } else {
+            None
+        };
+
         let config = UtreexoNodeConfig {
             disable_dns_seeds: self.config.disable_dns_seeds,
             network: self.config.network,
@@ -498,6 +537,8 @@ impl Florestad {
             filter_start_height: self.config.filters_start_height,
             user_agent: self.config.user_agent.clone(),
             allow_v1_fallback: self.config.allow_v1_fallback,
+            #[cfg(feature = "experimental-script")]
+            swift_sync_verifier,
             ..Default::default()
         };
 

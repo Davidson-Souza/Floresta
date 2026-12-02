@@ -48,6 +48,7 @@ zmq-server = ["floresta-node/zmq-server"]
 json-rpc = ["floresta-node/json-rpc", "compact-filters"]
 metrics = ["floresta-node/metrics"]
 tokio-console = ["dep:console-subscriber"]
+experimental-script = ["floresta-node/experimental-script"]
 
 [lints]
 workspace = true

@@ -79,6 +79,8 @@ fn main() {
         log_to_stdout: true,
         log_file,
         assume_valid: params.assume_valid,
+        #[cfg(feature = "experimental-script")]
+        experimental_script: params.experimental_script,
         #[cfg(feature = "zmq-server")]
         zmq_address: params.zmq_address,
         #[cfg(feature = "json-rpc")]

@@ -13,6 +13,8 @@ mod florestad;
 #[cfg(feature = "json-rpc")]
 #[cfg_attr(not(test), deny(clippy::unwrap_used))]
 mod json_rpc;
+#[cfg(feature = "experimental-script")]
+pub mod swift_sync_verifier;
 #[cfg(feature = "zmq-server")]
 mod zmq;
 
