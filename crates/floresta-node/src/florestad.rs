@@ -582,7 +582,7 @@ impl Florestad {
                 }
                 // The header splits on the first `:`, so a colon here never matches.
                 if user.contains(':') {
-                    return Err(FlorestadError::ColonInRpcUser(user));
+                    return Err(FlorestadError::ColonInRpcUser);
                 }
                 info!("RPC password auth configured for user '{user}'");
                 entries.push(json_rpc::auth::RpcAuth::from_password(&user, &pass));
