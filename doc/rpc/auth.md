@@ -238,3 +238,13 @@ get a 503. Core accepts the same trade.
   -rpcuser/-rpcpassword or -rpcauth entries`: the daemon refuses to
   start because nobody could authenticate. Add at least one credential
   configuration.
+
+- `--rpc-user must be ASCII; non-ASCII credentials can never authenticate`
+  (or `--rpc-password`): the daemon refuses to start, since the
+  `Authorization` header is parsed as ASCII and the login could never
+  match. Use ASCII only.
+
+- `unexpected argument '-a' found` for a password starting with `-`:
+  `-P -abc` and `--rpc-password -abc` read `-abc` as another flag. Use
+  the `=` form, `--rpc-password=-abc`. `rpcauth.py` can generate such
+  passwords.

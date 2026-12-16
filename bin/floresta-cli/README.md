@@ -8,4 +8,12 @@ floresta-cli help <command> # this will show the help for the command including 
 floresta-cli [<options>] <command> <args> #general command usage
 ```
 
+### Authentication
+
+By default, `floresta-cli` logs in with the cookie file `florestad` writes at start, `~/.floresta/.cookie` on mainnet or `~/.floresta/<network>/.cookie` otherwise. If `florestad` runs with a custom `--data-dir` or `--rpc-cookie-file`, pass the same flag here.
+
+To use a password instead, pass `--rpc-user` and `--rpc-password`.
+
+See [auth.md](../../doc/rpc/auth.md) for all auth modes.
+
 We also have `man pages` that can be generated using the instructions outlined [here](../../doc/rpc_man/README.md).
