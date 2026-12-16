@@ -231,7 +231,7 @@ impl Display for FlorestadError {
                 write!(f, "Failure while loading flat chainstore: {err:?}")
             }
             Self::InvalidRpcAuth => {
-                // Matches Bitcoin Core's wording (httprpc.cpp:300).
+                // Matches Bitcoin Core's wording in `InitRPCAuthentication`.
                 write!(f, "Invalid -rpcauth argument.")
             }
             Self::ConflictingCookieFlags(path) => {
