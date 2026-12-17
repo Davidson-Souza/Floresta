@@ -549,6 +549,12 @@ impl Florestad {
                 if let Some(path) = self.config.rpc_cookie_file.clone() {
                     return Err(FlorestadError::ConflictingCookieFlags(path));
                 }
+                // The CLI wins over config.toml, as in Core.
+                if self.get_config_file().rpc.cookie_file.is_some() {
+                    warn!(
+                        "ignoring [rpc] cookie_file from config.toml: --no-rpc-cookie-file is set"
+                    );
+                }
             }
 
             // Parsed before the cookie is written, so a malformed entry cannot
