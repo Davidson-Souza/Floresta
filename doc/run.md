@@ -89,6 +89,32 @@ To disable compact block filters, start the node with the `--no-cfilters` flag. 
 florestad --no-cfilters
 ```
 
+## Disabling interfaces
+
+`florestad` exposes three interfaces that you can turn off individually.
+
+The JSON-RPC server is built with the `json-rpc` feature, which is enabled by default. When it is compiled in, you can disable it at runtime with `--disable-rpc`.
+
+```bash
+florestad --disable-rpc
+```
+
+The Electrum server can be disabled with `--disable-electrum`.
+
+```bash
+florestad --disable-electrum
+```
+
+The Electrum server is what feeds newly validated blocks into the watch-only wallet, so while it is disabled the wallet will not update as new blocks are validated. Once you start it again, you can catch the wallet up with the `rescanblockchain` RPC, as long as the JSON-RPC server is enabled. The wallet also depends on compact block filters, which are enabled by default, so `rescanblockchain` will fail if the node was started with `--no-cfilters`.
+
+The ZMQ server is built with the `zmq-server` feature, which is not enabled by default. When it is compiled in, you can disable it at runtime with `--disable-zmq`.
+
+```bash
+florestad --disable-zmq
+```
+
+`--disable-rpc` and `--disable-zmq` are only available in binaries compiled with the matching Cargo feature (`json-rpc` and `zmq-server`). Since `zmq-server` is not enabled by default, a default build does not accept `--disable-zmq`. If you pass one of these flags to a binary built without that feature, `florestad` fails to start with an unknown-argument error instead of ignoring the flag. If you run `florestad` under a service manager (e.g. systemd), make sure the flags in your service file match how the binary was built.
+
 ## Getting Help
 
 You can get a list of all the available commands by running
