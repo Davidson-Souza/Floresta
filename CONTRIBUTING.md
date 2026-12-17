@@ -36,11 +36,21 @@ and maintain.
 
 To contribute a patch, the workflow is as follows:
 
-  1. Discuss the problem and proposed approach with project members
-  2. Fork Repository
+  1. Discuss the problem and proposed approach with team members in a GitHub issue
+  2. Wait for a team member to authorize the contribution by assigning the issue to you
+  3. Fork the repository
   3. Create topic branch
   4. Commit patches
-  5. Open a pull request
+  5. Open a pull request referencing the assigned issue using, for example, Closes #123
+
+### Contribution authorization
+
+The project uses a bot to automate contribution authorization. The bot checks that each pull request is linked to at least one open issue in the repository and that all linked issues
+are assigned to the pull request author.
+
+Authorization is automatically reevaluated whenever a linked issue's assignment or status changes.
+
+Unauthorized pull requests will be automatically closed with an explanation. Authorized pull requests proceed through the normal peer review process.
 
 ### Working on crates published to crates.io
 
