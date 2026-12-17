@@ -129,7 +129,7 @@ pub enum FlorestadError {
     NonAsciiCredential(&'static str),
 
     /// A configured RPC username contains `:`, the header's own separator.
-    ColonInRpcUser(String),
+    ColonInRpcUser,
 }
 
 impl Display for FlorestadError {
@@ -250,10 +250,10 @@ impl Display for FlorestadError {
                     "{field} must be ASCII; non-ASCII credentials can never authenticate"
                 )
             }
-            Self::ColonInRpcUser(user) => {
+            Self::ColonInRpcUser => {
                 write!(
                     f,
-                    "--rpc-user '{user}' must not contain ':'; it separates user from password \
+                    "--rpc-user must not contain ':'; it separates user from password \
                      in the Authorization header, so this can never authenticate"
                 )
             }
