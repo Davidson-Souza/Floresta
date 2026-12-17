@@ -140,7 +140,8 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     /// Override the path where florestad writes the RPC cookie file.
     /// Absolute paths are used as-is; relative paths are joined against the
-    /// net-specific data directory.
+    /// net-specific data directory. Any file at this path is replaced on
+    /// start and removed on shutdown.
     pub rpc_cookie_file: Option<PathBuf>,
 
     #[arg(long)]

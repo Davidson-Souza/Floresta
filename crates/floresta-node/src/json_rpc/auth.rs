@@ -223,11 +223,12 @@ pub(crate) async fn auth_middleware(
 
 /// Credential checks allowed at once. A failing one holds its slot across the
 /// delay, capping guesses at roughly `AUTH_SLOTS / 250 ms`. Core caps the same
-/// rate with its 16 HTTP workers, each blocked by its sleep (httprpc.cpp:128).
+/// rate with its 16 HTTP workers, each blocked by its sleep in
+/// `HTTPReq_JSONRPC`.
 const AUTH_SLOTS: usize = 16;
 
 /// Requests allowed to queue for a slot before shedding, as Core sheds past
-/// `-rpcworkqueue` (httpserver.cpp:255). Zero would make any attacker holding
+/// `-rpcworkqueue` in `http_request_cb`. Zero would make any attacker holding
 /// the slots an instant outage; unbounded would let one grow a backlog.
 const AUTH_QUEUE_DEPTH: usize = 64;
 
@@ -260,7 +261,7 @@ async fn acquire_auth_slot() -> Option<SemaphorePermit<'static>> {
     AUTH_LIMIT.acquire().await.ok()
 }
 
-/// Delay before a 401, matching Core (httprpc.cpp:128).
+/// Delay before a 401, matching Core's `HTTPReq_JSONRPC`.
 const REJECT_DELAY: Duration = Duration::from_millis(250);
 
 /// Applies [`REJECT_DELAY`] before the 401, for present-but-invalid headers
@@ -294,7 +295,7 @@ fn service_unavailable() -> Response {
 
 /// Configured RPC credentials for this process: cookie, `-rpcuser`/`-rpcpassword`,
 /// and any `-rpcauth` entries all live in a single vector. First match wins.
-/// Mirrors Bitcoin Core's `g_rpcauth` (httprpc.cpp:36).
+/// Mirrors Bitcoin Core's `g_rpcauth`.
 pub(crate) struct Auth {
     entries: Vec<RpcAuth>,
 }
@@ -397,7 +398,8 @@ pub(crate) enum RpcAuthParseError {
 
 impl fmt::Display for RpcAuthParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Match Bitcoin Core's wording (httprpc.cpp:308) for the operator log.
+        // Match Bitcoin Core's wording in `InitRPCAuthentication` for the
+        // operator log.
         write!(f, "Invalid -rpcauth argument.")
     }
 }
@@ -950,7 +952,7 @@ mod tests {
         );
 
         // An uppercase salt is fine: Core uses the salt string verbatim as the
-        // HMAC key on both sides (httprpc.cpp:74), so rejecting it would
+        // HMAC key on both sides (`CheckUserAuthorized`), so rejecting it would
         // refuse a config bitcoind accepts. Verify a real login succeeds.
         let salt = "CF2C6B493E4690DE904306D1A82EF1CC";
         let pass = "Ys-WMXs6znL6q2BH9yjh77k9keytl4JpCshiapNCMyg";

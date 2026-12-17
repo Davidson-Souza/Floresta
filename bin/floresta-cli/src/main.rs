@@ -69,7 +69,7 @@ mod credentials {
 
     /// Resolve the basic-auth credentials for the RPC call.
     ///
-    /// The password decides, as in `bitcoin-cli` (bitcoin-cli.cpp:869) and
+    /// The password decides, as in `bitcoin-cli`'s `CallRPC` and
     /// florestad:
     ///   1. `--rpc-password` non-empty: send it with `--rpc-user`, or an empty
     ///      user when absent. Such a daemon writes no cookie to fall back to.
@@ -164,7 +164,7 @@ mod credentials {
         #[test]
         fn empty_password_falls_back_to_the_cookie() {
             // `-P "$UNSET_VAR"` must not send a blank password and 401. Core
-            // (bitcoin-cli.cpp:869) and florestad both read empty as unset.
+            // (`CallRPC` in bitcoin-cli) and florestad both read empty as unset.
             for args in [
                 vec![
                     "--rpc-password=",
