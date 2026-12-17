@@ -1,0 +1,6 @@
+authorization:
+  mode: enforce
+  require-linked-issue: true
+  require-open-issue: true
+  require-author-assignment: true
+  allow-maintainer-bypass: false
