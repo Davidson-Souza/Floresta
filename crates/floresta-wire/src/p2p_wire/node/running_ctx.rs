@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -13,6 +14,7 @@ use bitcoin::BlockHash;
 use bitcoin::bip158::BlockFilter;
 use bitcoin::p2p::ServiceFlags;
 use bitcoin::p2p::address::AddrV2Message;
+use floresta_chain::BlockchainError;
 use floresta_chain::ThreadSafeChain;
 use floresta_chain::proof_util;
 use floresta_chain::pruned_utreexo::BlockchainInterface;
@@ -31,7 +33,9 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::block_proof::Bitmap;
 use crate::node::ConnectionKind;
+use crate::node::InflightBlock;
 use crate::node::InflightRequests;
 use crate::node::MAX_ADDRV2_ADDRESSES;
 use crate::node::NodeNotification;
@@ -59,6 +63,14 @@ const MAX_LAST_INVS: usize = 144; // Around one day worth of blocks
 const MAX_REORG_DEPTH: u32 = 288; // The expected amount of blocks mined in two days
 
 #[derive(Debug, Clone)]
+struct BlockAnnouncement {
+    when: Instant,
+    peers: Vec<PeerId>,
+    /// A bridge that has announced this block, even outside the scoring window.
+    utreexo_peer: Option<PeerId>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RunningNode {
     pub(crate) last_address_rearrange: Instant,
     /// To find peers with a good connectivity, keep track of what peers sent us an inv message
@@ -66,7 +78,7 @@ pub struct RunningNode {
     /// to disconnect a peer, we should disconnect the ones that didn't send us an inv message
     /// in a timely manner, but keep the ones that notified us of a new blocks the fastest.
     /// We also keep the moment we received the first inv message
-    pub(crate) last_invs: HashMap<BlockHash, (Instant, Vec<PeerId>)>,
+    last_invs: HashMap<BlockHash, BlockAnnouncement>,
     pub(crate) inflight_filters: BTreeMap<u32, BlockFilter>,
 }
 
@@ -515,7 +527,7 @@ where
             return LoopControl::Continue;
         }
 
-        try_and_log!(self.ask_for_missed_proofs());
+        try_and_log!(self.request_announced_proofs());
 
         LoopControl::Continue
     }
@@ -575,11 +587,8 @@ where
     }
 
     fn ask_missed_block(&mut self) -> Result<(), WireError> {
-        let tip = self.chain.get_height().unwrap();
-        let next = self.chain.get_validation_index().unwrap();
-        if tip == next {
-            return Ok(());
-        }
+        let next = self.chain.get_validation_index()?;
+        let tip = self.chain.get_height()?;
 
         let mut blocks = Vec::new();
         for i in (next + 1)..=tip {
@@ -616,8 +625,8 @@ where
     /// 6 blocks.
     fn get_peer_score(&self, peer: PeerId) -> u32 {
         let mut score = 0;
-        for block in self.context.last_invs.keys() {
-            if self.context.last_invs[block].1.contains(&peer) {
+        for announcement in self.context.last_invs.values() {
+            if announcement.peers.contains(&peer) {
                 score += 1;
             }
         }
@@ -645,12 +654,50 @@ where
         Ok(())
     }
 
+    /// A bridge inv makes proofs available for that block and its unvalidated ancestors.
+    /// Bodies may arrive before or after the inv; only request proofs for cached bodies.
+    fn request_announced_proofs(&mut self) -> Result<(), WireError> {
+        for (announced, announcement) in &self.context.last_invs {
+            let Some(bridge) = announcement.utreexo_peer else {
+                continue;
+            };
+            let mut hash = *announced;
+            if !self.blocks.contains_key(&hash) {
+                hash = match self.chain.get_block_header(&hash).map_err(WireError::from) {
+                    Ok(header) => header.prev_blockhash,
+                    Err(WireError::Blockchain(BlockchainError::BlockNotPresent)) => continue,
+                    Err(error) => return Err(error),
+                };
+            }
+            while let Some(block) = self.blocks.get(&hash) {
+                let parent = block.block.header.prev_blockhash;
+                let request = InflightRequests::UtreexoProof(hash);
+                if block.aux_data.is_none() && !self.inflight.contains_key(&request) {
+                    let message = NodeRequest::GetBlockProof((hash, Bitmap::new(), Bitmap::new()));
+                    let peer = if self
+                        .peers
+                        .get(&bridge)
+                        .is_some_and(|peer| peer.state == PeerStatus::Ready)
+                    {
+                        self.send_to_peer(bridge, message)?;
+                        bridge
+                    } else {
+                        self.send_to_fast_peer(message, service_flags::UTREEXO.into())?
+                    };
+                    self.common.inflight.insert(request, (peer, Instant::now()));
+                }
+                hash = parent;
+            }
+        }
+        Ok(())
+    }
+
     fn handle_new_block(&mut self, block: BlockHash, peer: u32) -> Result<(), WireError> {
-        if self.inflight.contains_key(&InflightRequests::Headers) {
+        if self.chain.get_block_header(&block).is_ok() {
             return Ok(());
         }
 
-        if self.chain.get_block_header(&block).is_ok() {
+        if self.inflight.contains_key(&InflightRequests::Headers) {
             return Ok(());
         }
 
@@ -690,54 +737,49 @@ where
                     }
 
                     PeerMessages::NewBlock(block) => {
-                        debug!("We got an inv with block {block} requesting it");
+                        let is_utreexo = self.peers[&peer]
+                            .services
+                            .has(service_flags::UTREEXO.into());
+                        debug!("We got an inv with block {block}");
                         // This shouldn't happen under normal operation, but prevents worse-case
                         // scenarios.
                         if self.context.last_invs.len() >= MAX_LAST_INVS {
                             self.context.last_invs.drain();
                         }
 
-                        match self.context.last_invs.get_mut(&block) {
-                            Some((when, peers)) => {
-                                if peers.contains(&peer) {
-                                    return Ok(());
+                        self.context.last_invs.retain(|_, announcement| {
+                            announcement.when.elapsed() <= MAX_INV_RETENTION_TIME
+                        });
+                        let announcement =
+                            self.context.last_invs.entry(block).or_insert_with(|| {
+                                BlockAnnouncement {
+                                    when: Instant::now(),
+                                    peers: Vec::new(),
+                                    utreexo_peer: None,
                                 }
-
-                                // if it's been less than 5 seconds since we got the first inv message
-                                // for this block, we should mark as this peer sent us in a timely manner
-                                if when.elapsed() < Duration::from_secs(5) {
-                                    peers.push(peer);
-                                }
-                            }
-
-                            None => {
-                                self.context.last_invs.retain(|_, (when, _)| {
-                                    when.elapsed() <= MAX_INV_RETENTION_TIME
-                                });
-                                self.context
-                                    .last_invs
-                                    .insert(block, (Instant::now(), vec![peer]));
-                            }
+                            });
+                        if announcement.when.elapsed() < Duration::from_secs(5)
+                            && !announcement.peers.contains(&peer)
+                        {
+                            announcement.peers.push(peer);
                         }
-
-                        // Don't request a block twice
-                        let already_requested =
-                            self.inflight.contains_key(&InflightRequests::Blocks(block))
-                                || self.blocks.contains_key(&block);
-                        if already_requested {
-                            return Ok(());
-                        }
-
-                        if self.chain.get_block_header(&block).is_ok() {
-                            return Ok(());
+                        if is_utreexo {
+                            announcement.utreexo_peer = Some(peer);
                         }
 
                         self.handle_new_block(block, peer)?;
+                        if is_utreexo {
+                            self.request_announced_proofs()?;
+                        }
                     }
 
                     PeerMessages::Block(block) => {
                         if let Some(block) = self.handle_received_block(block, peer)? {
-                            self.request_block_proof(block, peer)?;
+                            self.blocks.insert(
+                                block.block_hash(),
+                                InflightBlock::new(Arc::new(block), peer),
+                            );
+                            self.request_announced_proofs()?;
                         }
                     }
 
@@ -836,11 +878,10 @@ where
 
                             self.send_to_peer(
                                 peer,
-                                NodeRequest::GetBlock(vec![header.block_hash()], WitnessMode::Full),
+                                NodeRequest::GetBlock(vec![block_hash], WitnessMode::Full),
                             )?;
-
                             self.inflight.insert(
-                                InflightRequests::Blocks(header.block_hash()),
+                                InflightRequests::Blocks(block_hash),
                                 (peer, Instant::now()),
                             );
                         }
@@ -912,17 +953,21 @@ where
 mod tests {
     use std::fs;
     use std::sync::Arc;
+    use std::time::Duration;
     use std::time::Instant;
 
     use bitcoin::Network;
     use bitcoin::p2p::ServiceFlags;
+    use bitcoin::p2p::message_blockdata::Inventory;
     use floresta_chain::AssumeValidArg;
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
     use floresta_chain::FlatChainStoreConfig;
     use floresta_chain::pruned_utreexo::UpdatableChainstate;
     use floresta_common::Ema;
+    use floresta_common::service_flags;
     use floresta_mempool::Mempool;
+    use rustreexo::proof::Proof;
     use tokio::sync::Mutex;
     use tokio::sync::RwLock;
     use tokio::sync::mpsc::UnboundedReceiver;
@@ -933,7 +978,9 @@ mod tests {
     use crate::address_man::AddressMan;
     use crate::address_man::AddressState;
     use crate::address_man::LocalAddress;
+    use crate::block_proof::Bitmap;
     use crate::node::ConnectionKind;
+    use crate::node::InflightBlock;
     use crate::node::InflightRequests;
     use crate::node::LocalPeerView;
     use crate::node::NodeNotification;
@@ -941,10 +988,12 @@ mod tests {
     use crate::node::PeerStatus;
     use crate::node::UtreexoNode;
     use crate::node::WitnessMode;
+    use crate::node::running_ctx::MAX_INV_RETENTION_TIME;
     use crate::node::running_ctx::RunningNode;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::peer::Version;
     use crate::p2p_wire::tests::signet_headers;
+    use crate::p2p_wire::tests::utils::signet_blocks;
 
     type TestChain = Arc<ChainState<FlatChainStore>>;
     type TestNode = UtreexoNode<TestChain, RunningNode>;
@@ -1005,11 +1054,14 @@ mod tests {
         kind: ConnectionKind,
     ) -> UnboundedReceiver<NodeRequest> {
         let (sender, receiver) = unbounded_channel();
+        // Ready fixtures bypass the handshake that normally seeds latency samples.
+        let mut message_times = Ema::with_half_life_50();
+        message_times.add(1.0);
 
         node.peers.insert(
             peer_id,
             LocalPeerView {
-                message_times: Ema::with_half_life_50(),
+                message_times,
                 state: PeerStatus::Ready,
                 channel: sender,
                 services: peer_services(),
@@ -1026,6 +1078,167 @@ mod tests {
         );
 
         receiver
+    }
+
+    #[tokio::test]
+    async fn ordinary_headers_download_blocks_without_bridge_invs() {
+        let (mut node, mut regular) =
+            test_node_with_peer(0, ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK));
+        let header = signet_headers()[2];
+        let hash = header.block_hash();
+        notify(&mut node, 0, PeerMessages::Headers(vec![header])).await;
+        assert_eq!(
+            regular.try_recv().unwrap(),
+            NodeRequest::GetBlock(vec![hash], WitnessMode::Full)
+        );
+        node.ask_missed_block().unwrap();
+        assert_eq!(
+            regular.try_recv().unwrap(),
+            NodeRequest::GetBlock(vec![header.prev_blockhash], WitnessMode::Full)
+        );
+
+        for hash in [header.prev_blockhash, hash] {
+            let block = signet_blocks().remove(&hash).unwrap();
+            notify(&mut node, 0, PeerMessages::Block(block)).await;
+            assert!(node.blocks[&hash].aux_data.is_some());
+            assert!(!node.inflight.contains_key(&InflightRequests::Blocks(hash)));
+        }
+        assert!(regular.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn proof_retries_survive_announcement_eviction() {
+        let (mut node, mut regular) =
+            test_node_with_peer(0, ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK));
+        let mut original = insert_bridge(&mut node, 1);
+        let mut replacement = insert_bridge(&mut node, 2);
+        let header = signet_headers()[2];
+        let hash = header.block_hash();
+        node.chain.accept_header(header).unwrap();
+        cache_block(&mut node, 1, true);
+        cache_block(&mut node, 2, false);
+        notify(&mut node, 1, PeerMessages::NewBlock(hash)).await;
+        assert_eq!(
+            original.try_recv().unwrap(),
+            NodeRequest::GetBlockProof((hash, Bitmap::new(), Bitmap::new()))
+        );
+
+        node.context.last_invs.get_mut(&hash).unwrap().when =
+            Instant::now() - MAX_INV_RETENTION_TIME - Duration::from_secs(1);
+        notify(&mut node, 0, PeerMessages::NewBlock(hash)).await;
+        node.request_announced_proofs().unwrap();
+        notify(&mut node, 1, PeerMessages::NotFound(Inventory::Block(hash))).await;
+        assert_eq!(
+            replacement.try_recv().unwrap(),
+            NodeRequest::GetBlockProof((hash, Bitmap::new(), Bitmap::new()))
+        );
+        assert_eq!(node.inflight[&InflightRequests::UtreexoProof(hash)].0, 2);
+        assert_eq!(node.peers[&1].state, PeerStatus::Ready);
+        assert_eq!(node.peers[&1].banscore, 0);
+        assert!(regular.try_recv().is_err());
+        assert!(original.try_recv().is_err());
+    }
+
+    fn insert_bridge(node: &mut TestNode, peer: u32) -> UnboundedReceiver<NodeRequest> {
+        let receiver = insert_peer(
+            node,
+            peer,
+            ConnectionKind::OutboundFullRelay(service_flags::UTREEXO.into()),
+        );
+        node.peers.get_mut(&peer).unwrap().services |= service_flags::UTREEXO.into();
+        node.peer_by_service
+            .entry(service_flags::UTREEXO.into())
+            .or_default()
+            .push(peer);
+        receiver
+    }
+
+    async fn notify(node: &mut TestNode, peer: u32, message: PeerMessages) {
+        node.handle_notification(NodeNotification::FromPeer(peer, message, Instant::now()))
+            .await
+            .unwrap();
+    }
+
+    fn cache_block(node: &mut TestNode, height: usize, has_proof: bool) {
+        let hash = signet_headers()[height].block_hash();
+        let block = signet_blocks().remove(&hash).unwrap();
+        node.blocks.insert(
+            hash,
+            InflightBlock {
+                block: Arc::new(block),
+                peer: 0,
+                aux_data: has_proof.then(|| (Vec::new(), Proof::default(), 0)),
+                processing_since: None,
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_inv_gates_only_proofs_and_recovers_missing_parent_proofs() {
+        for inv_before_body in [true, false] {
+            for parent_has_proof in [true, false] {
+                let (mut node, mut regular) = test_node_with_peer(
+                    0,
+                    ConnectionKind::OutboundFullRelay(ServiceFlags::NETWORK),
+                );
+                let mut bridge = insert_bridge(&mut node, 1);
+                let mut unannounced_bridge = insert_bridge(&mut node, 2);
+                let header = signet_headers()[2];
+                let hash = header.block_hash();
+                notify(&mut node, 0, PeerMessages::NewBlock(hash)).await;
+                assert!(matches!(
+                    regular.try_recv().unwrap(),
+                    NodeRequest::GetHeaders(_)
+                ));
+
+                // Proof generation may outlast the peer scoring window.
+                node.context.last_invs.get_mut(&hash).unwrap().when =
+                    Instant::now() - Duration::from_secs(6);
+                if inv_before_body {
+                    notify(&mut node, 1, PeerMessages::NewBlock(hash)).await;
+                    assert!(bridge.try_recv().is_err());
+                }
+                notify(&mut node, 0, PeerMessages::Headers(vec![header])).await;
+                assert_eq!(
+                    regular.try_recv().unwrap(),
+                    NodeRequest::GetBlock(vec![hash], WitnessMode::Full)
+                );
+                cache_block(&mut node, 1, parent_has_proof);
+                cache_block(&mut node, 2, false);
+                node.inflight.remove(&InflightRequests::Blocks(hash));
+                if !inv_before_body {
+                    node.request_announced_proofs().unwrap();
+                    assert!(bridge.try_recv().is_err());
+                    assert!(unannounced_bridge.try_recv().is_err());
+                    notify(&mut node, 1, PeerMessages::NewBlock(hash)).await;
+                }
+                node.request_announced_proofs().unwrap();
+                let requests = [bridge.try_recv().ok(), bridge.try_recv().ok()];
+                assert!(requests.contains(&Some(NodeRequest::GetBlockProof((
+                    hash,
+                    Bitmap::new(),
+                    Bitmap::new()
+                )))));
+                if parent_has_proof {
+                    assert!(requests.contains(&None));
+                } else {
+                    assert!(requests.contains(&Some(NodeRequest::GetBlockProof((
+                        header.prev_blockhash,
+                        Bitmap::new(),
+                        Bitmap::new()
+                    )))));
+                }
+                assert_eq!(node.inflight[&InflightRequests::UtreexoProof(hash)].0, 1);
+                assert_eq!(node.get_peer_score(1), 0);
+
+                notify(&mut node, 1, PeerMessages::NewBlock(hash)).await;
+                node.ask_missed_block().unwrap();
+                node.request_announced_proofs().unwrap();
+                assert!(regular.try_recv().is_err());
+                assert!(bridge.try_recv().is_err());
+                assert!(unannounced_bridge.try_recv().is_err());
+            }
+        }
     }
 
     /// Creates a test node with a single ready peer of the given kind.
@@ -1134,6 +1347,10 @@ mod tests {
         ))
         .await
         .expect("extra peer headers should be handled");
+        assert_eq!(
+            extra_peer_receiver.try_recv().unwrap(),
+            NodeRequest::GetBlock(vec![useful_header.block_hash()], WitnessMode::Full)
+        );
 
         assert_eq!(
             regular_peer_receiver
@@ -1149,11 +1366,5 @@ mod tests {
             ConnectionKind::BlockRelayOnly(services) if services == peer_services()
         ));
         assert!(node.peer_ids.contains(&extra_peer));
-        assert_eq!(
-            extra_peer_receiver
-                .try_recv()
-                .expect("block-relay-only peer should be asked for the new block"),
-            NodeRequest::GetBlock(vec![useful_header.block_hash()], WitnessMode::Full)
-        );
     }
 }

@@ -33,6 +33,7 @@ use crate::address_man::AddressState;
 use crate::address_man::LocalAddress;
 use crate::bitcoin_socket_addr::BitcoinSocketAddr;
 use crate::block_proof::Bitmap;
+use crate::node::WitnessMode;
 use crate::node::running_ctx::RunningNode;
 use crate::node_context::NodeContext;
 use crate::node_context::PeerId;
@@ -484,26 +485,74 @@ where
         Ok(())
     }
 
-    /// Handles a NOTFOUND inventory by completing any matching inflight user request with `None`.
-    pub(crate) fn handle_notfound_msg(&mut self, inv: Inventory) -> Result<(), WireError> {
+    /// A notfound completes the peer's attempt, not the download. Reassign matching inflight
+    /// requests to another peer, without disconnecting or punishing the peer that replied.
+    pub(crate) fn handle_notfound_msg(
+        &mut self,
+        inv: Inventory,
+        peer: PeerId,
+    ) -> Result<(), WireError> {
         match inv {
             Inventory::Error => {}
 
             Inventory::Block(block)
             | Inventory::WitnessBlock(block)
             | Inventory::CompactBlock(block) => {
-                if let Some(request) = self
+                let is_user_request = self
                     .inflight_user_requests
-                    .remove(&UserRequest::Block(block))
-                {
-                    request
-                        .2
-                        .send(NodeResponse::Block(None))
-                        .map_err(|_| WireError::ResponseSendError)?;
+                    .get(&UserRequest::Block(block))
+                    .is_some_and(|request| request.0 == peer);
+                let mut retry_error = None;
+                for request in [
+                    InflightRequests::Blocks(block),
+                    InflightRequests::UtreexoProof(block),
+                ] {
+                    let is_block = matches!(request, InflightRequests::Blocks(_));
+                    let requested = self
+                        .inflight
+                        .get(&request)
+                        .map_or(is_block && is_user_request, |&(id, _)| id == peer);
+                    if !requested {
+                        continue;
+                    }
+                    if let Err(error) = self.redo_inflight_request(&request, Some(peer)) {
+                        // There is no outstanding attempt to time out after a reply.
+                        self.inflight.remove(&request);
+                        if is_block {
+                            // Let normal sync refill recover the missing block without a queue.
+                            if let Some(height) = self.chain.get_block_height(&block)?
+                                && height > self.chain.get_validation_index()?
+                            {
+                                self.last_block_request = self.last_block_request.min(height - 1);
+                            }
+                            if is_user_request
+                                && let Some((_, _, sender)) = self
+                                    .inflight_user_requests
+                                    .remove(&UserRequest::Block(block))
+                            {
+                                sender
+                                    .send(NodeResponse::Block(None))
+                                    .map_err(|_| WireError::ResponseSendError)?;
+                            }
+                        }
+                        if !matches!(error, WireError::NoPeersAvailable) {
+                            retry_error = Some(error);
+                        }
+                    }
+                }
+                if let Some(error) = retry_error {
+                    return Err(error);
                 }
             }
 
             Inventory::WitnessTransaction(tx) | Inventory::Transaction(tx) => {
+                if !self
+                    .inflight_user_requests
+                    .get(&UserRequest::MempoolTransaction(tx))
+                    .is_some_and(|request| request.0 == peer)
+                {
+                    return Ok(());
+                }
                 if let Some(request) = self
                     .inflight_user_requests
                     .remove(&UserRequest::MempoolTransaction(tx))
@@ -552,13 +601,36 @@ where
             return Ok(None);
         }
 
+        // A late reply must not consume an attempt reassigned to another peer.
+        let requested_peer = match &msg {
+            PeerMessages::Block(block) => {
+                let hash = block.block_hash();
+                self.inflight
+                    .get(&InflightRequests::Blocks(hash))
+                    .map(|&(peer, _)| peer)
+                    .or_else(|| {
+                        self.inflight_user_requests
+                            .get(&UserRequest::Block(hash))
+                            .map(|request| request.0)
+                    })
+            }
+            PeerMessages::UtreexoProof(proof) => self
+                .inflight
+                .get(&InflightRequests::UtreexoProof(proof.block_hash))
+                .map(|&(peer, _)| peer),
+            _ => None,
+        };
+        if requested_peer.is_some_and(|requested| requested != peer) {
+            return Ok(None);
+        }
+
         match msg {
             PeerMessages::Addr(addresses) => {
                 self.handle_addresses_from_peer(peer, addresses)?;
                 Ok(None)
             }
             PeerMessages::NotFound(inv) => {
-                self.handle_notfound_msg(inv)?;
+                self.handle_notfound_msg(inv, peer)?;
                 Ok(None)
             }
             PeerMessages::Transaction(tx) => {
@@ -633,8 +705,6 @@ where
             v.retain(|&id| id != peer);
         }
 
-        // User requests have no automatic retry. Dropping their response senders
-        // gives callers an error instead of leaving them waiting for this peer.
         self.inflight_user_requests
             .retain(|_, (requested_peer, _, _)| *requested_peer != peer);
 
@@ -649,7 +719,7 @@ where
         for req in inflight {
             self.inflight.remove(&req.0);
 
-            if let Err(e) = self.redo_inflight_request(&req.0) {
+            if let Err(e) = self.redo_inflight_request(&req.0, None) {
                 // CRITICAL: never drop the request, so we retry it later
                 self.inflight.insert(req.0, req.1);
                 // Retry the remaining requests before returning an error.
@@ -801,7 +871,7 @@ where
                 }
             }
 
-            if let Err(e) = self.redo_inflight_request(&req) {
+            if let Err(e) = self.redo_inflight_request(&req, None) {
                 // CRITICAL: never drop the request, so we retry it later, on the next tick.
                 // Keep the old timestamp so it stays expired.
                 self.inflight.insert(req, (peer, time));
@@ -855,26 +925,33 @@ where
     pub(crate) fn redo_inflight_request(
         &mut self,
         req: &InflightRequests,
+        excluded_peer: Option<PeerId>,
     ) -> Result<(), WireError> {
+        // Do not overwrite a retry that has already moved to another peer.
+        if self
+            .inflight
+            .get(req)
+            .is_some_and(|&(peer, _)| Some(peer) != excluded_peer)
+        {
+            return Ok(());
+        }
+
         match req {
             InflightRequests::UtreexoProof(block_hash) => {
                 if !self.has_utreexo_peers() {
-                    return Ok(());
+                    return Err(WireError::NoPeersAvailable);
                 }
 
                 if !self.blocks.contains_key(block_hash) {
                     // If we don't have the block anymore, we can't ask for the proof
+                    self.inflight.remove(req);
                     return Ok(());
                 }
 
-                if self.inflight.contains_key(req) {
-                    // If we already have an inflight request for this block, we don't need to redo it
-                    return Ok(());
-                }
-
-                let peer = self.send_to_fast_peer(
+                let peer = self.send_to_fast_peer_inner(
                     NodeRequest::GetBlockProof((*block_hash, Bitmap::new(), Bitmap::new())),
                     service_flags::UTREEXO.into(),
+                    excluded_peer,
                 )?;
 
                 self.inflight.insert(
@@ -884,22 +961,51 @@ where
             }
 
             InflightRequests::Blocks(block) => {
-                self.request_blocks(vec![*block])?;
+                let is_user_request = self
+                    .inflight_user_requests
+                    .contains_key(&UserRequest::Block(*block));
+                if !is_user_request && self.blocks.contains_key(block) {
+                    self.inflight.remove(req);
+                    return Ok(());
+                }
+                let witness = if is_user_request {
+                    WitnessMode::Full
+                } else {
+                    self.witness_mode
+                };
+                let peer = self.send_to_fast_peer_inner(
+                    NodeRequest::GetBlock(vec![*block], witness),
+                    ServiceFlags::NETWORK,
+                    excluded_peer,
+                )?;
+                let now = Instant::now();
+                self.inflight.insert(req.clone(), (peer, now));
+                if let Some(request) = self
+                    .inflight_user_requests
+                    .get_mut(&UserRequest::Block(*block))
+                {
+                    request.0 = peer;
+                    request.1 = now;
+                }
             }
 
             InflightRequests::Headers => {
                 let locator = self.chain.get_block_locator()?;
-                let peer =
-                    self.send_to_fast_peer(NodeRequest::GetHeaders(locator), ServiceFlags::NONE)?;
+                let peer = self.send_to_fast_peer_inner(
+                    NodeRequest::GetHeaders(locator),
+                    ServiceFlags::NONE,
+                    excluded_peer,
+                )?;
 
                 self.inflight
                     .insert(InflightRequests::Headers, (peer, Instant::now()));
             }
 
             InflightRequests::UtreexoState(_) => {
-                let peer = self.send_to_fast_peer(
+                let peer = self.send_to_fast_peer_inner(
                     NodeRequest::GetUtreexoState((self.chain.get_block_hash(0).unwrap(), 0)),
                     service_flags::UTREEXO.into(),
+                    excluded_peer,
                 )?;
                 self.inflight
                     .insert(InflightRequests::UtreexoState(peer), (peer, Instant::now()));
@@ -913,9 +1019,10 @@ where
                     return Ok(());
                 };
 
-                let peer = self.send_to_fast_peer(
+                let peer = self.send_to_fast_peer_inner(
                     NodeRequest::GetFilter((self.last_filter, filters.get_height()? + 1)),
                     ServiceFlags::COMPACT_FILTERS,
+                    excluded_peer,
                 )?;
 
                 self.inflight
@@ -975,6 +1082,19 @@ where
             PeerMessages::Headers(_) => InflightRequests::Headers,
             PeerMessages::BlockFilter(_) => InflightRequests::GetFilters,
             PeerMessages::UtreexoState(_) => InflightRequests::UtreexoState(peer),
+            PeerMessages::UtreexoProof(proof) => InflightRequests::UtreexoProof(proof.block_hash),
+            PeerMessages::NotFound(
+                Inventory::Block(hash)
+                | Inventory::WitnessBlock(hash)
+                | Inventory::CompactBlock(hash),
+            ) => {
+                let proof = InflightRequests::UtreexoProof(*hash);
+                if self.inflight.get(&proof).is_some_and(|&(id, _)| id == peer) {
+                    proof
+                } else {
+                    InflightRequests::Blocks(*hash)
+                }
+            }
             _ => return None,
         };
         let (request_peer, sent_at) = self.inflight.get(&request)?;

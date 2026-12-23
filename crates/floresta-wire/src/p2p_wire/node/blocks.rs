@@ -65,7 +65,7 @@ impl InflightBlock {
     /// If the block doesn't spend any output (i.e., coinbase transaction only) this method adds
     /// empty auxiliary data, which marks this inflight block as ready to process. Blocks with
     /// transactions require [`UtreexoData`] (see [`InflightBlock::add_utreexo_data`]).
-    fn new(block: Arc<Block>, peer: PeerId) -> Self {
+    pub(super) fn new(block: Arc<Block>, peer: PeerId) -> Self {
         let aux_data = match block.txdata.len() {
             1 => Some((Vec::new(), Proof::default(), peer)),
             _ => None, // we need auxiliary data for the txs
@@ -298,7 +298,7 @@ where
         self.check_is_user_block_and_reply(block)
     }
 
-    /// Stores an accepted block and requests its Utreexo proof when needed.
+    /// Stores an accepted block and requests its proof during initial synchronization.
     ///
     /// The block must have been accepted by [`Self::handle_received_block`]: requested
     /// gating, structure validation, user-request retry and user replies all happen
@@ -317,10 +317,8 @@ where
 
         // We only need auxiliary utreexo data if there are non-coinbase transactions
         if txdata_len != 1 {
-            let utreexo_peer = self.send_to_fast_peer(
-                NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new())),
-                service_flags::UTREEXO.into(),
-            )?;
+            let request = NodeRequest::GetBlockProof((block_hash, Bitmap::new(), Bitmap::new()));
+            let utreexo_peer = self.send_to_fast_peer(request, service_flags::UTREEXO.into())?;
 
             self.inflight.insert(
                 InflightRequests::UtreexoProof(block_hash),
@@ -378,10 +376,8 @@ where
                     return None;
                 }
 
-                if !self
-                    .inflight
-                    .contains_key(&InflightRequests::UtreexoProof(*hash))
-                {
+                let request = InflightRequests::UtreexoProof(*hash);
+                if !self.inflight.contains_key(&request) {
                     return Some(*hash);
                 }
 

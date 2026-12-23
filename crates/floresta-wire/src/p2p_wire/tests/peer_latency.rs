@@ -12,6 +12,7 @@ mod tests {
     use bitcoin::Network;
     use bitcoin::bip158::BlockFilter;
     use bitcoin::p2p::ServiceFlags;
+    use bitcoin::p2p::message_blockdata::Inventory;
     use floresta_chain::ChainState;
     use floresta_chain::FlatChainStore;
     use floresta_chain::pruned_utreexo::BlockchainInterface;
@@ -19,15 +20,19 @@ mod tests {
     use tokio::sync::oneshot;
 
     use crate::node::ConnectionKind;
+    use crate::node::InflightBlock;
     use crate::node::InflightRequests;
     use crate::node::NodeRequest;
     use crate::node::PeerStatus;
     use crate::node::UtreexoNode;
+    use crate::node::WitnessMode;
     use crate::node::chain_selector_ctx::ChainSelector;
     use crate::node::running_ctx::RunningNode;
     use crate::node::sync_ctx::SyncNode;
     use crate::node_context::NodeContext;
+    use crate::node_handle::NodeResponse;
     use crate::node_handle::UserRequest;
+    use crate::p2p_wire::block_proof::UtreexoProof;
     use crate::p2p_wire::peer::PeerMessages;
     use crate::p2p_wire::tests::utils::PeerData;
     use crate::p2p_wire::tests::utils::SetupNodeArgs;
@@ -339,5 +344,216 @@ mod tests {
         assert!(node.inflight.contains_key(&fresh_request));
         assert!(node.blocks.contains_key(&hash));
         assert_eq!(node.peers[&1].banscore, 0);
+    }
+
+    #[tokio::test]
+    async fn notfound_retries_block_and_proof_with_another_peer_without_punishment() {
+        for proof in [false, true] {
+            let mut node = latency_node::<RunningNode>();
+            let (sender, mut original) = unbounded_channel();
+            node.peers.get_mut(&0).unwrap().channel = sender;
+            let (sender, mut replacement) = unbounded_channel();
+            node.peers.get_mut(&1).unwrap().channel = sender;
+            let hash = node.chain.get_block_hash(1).unwrap();
+            let request = if proof {
+                node.blocks.insert(
+                    hash,
+                    InflightBlock {
+                        peer: 0,
+                        block: Arc::new(signet_blocks().remove(&hash).unwrap()),
+                        aux_data: None,
+                        processing_since: None,
+                    },
+                );
+                InflightRequests::UtreexoProof(hash)
+            } else {
+                InflightRequests::Blocks(hash)
+            };
+            let sent_at = Instant::now() - Duration::from_secs(RunningNode::REQUEST_TIMEOUT + 1);
+            node.inflight.insert(request.clone(), (0, sent_at));
+
+            let message = PeerMessages::NotFound(Inventory::WitnessBlock(hash));
+            assert_eq!(
+                node.register_message_time(&message, 0, Instant::now()),
+                Some(())
+            );
+            assert!(node.peers[&0].message_times.value().unwrap() > 1.0);
+            node.handle_peer_msg_common(message, 0).unwrap();
+            assert_eq!(node.inflight[&request].0, 1);
+            assert!(node.inflight[&request].1 > sent_at);
+            let retry = replacement.try_recv().unwrap();
+            if proof {
+                assert!(matches!(retry, NodeRequest::GetBlockProof((h, _, _)) if h == hash));
+            } else {
+                assert_eq!(retry, NodeRequest::GetBlock(vec![hash], WitnessMode::Full));
+            }
+
+            // Late or unsolicited notfound messages must not cancel another peer's attempt.
+            let retried = node.inflight.clone();
+            node.handle_peer_msg_common(PeerMessages::NotFound(Inventory::Block(hash)), 0)
+                .unwrap();
+            let late_reply = if proof {
+                PeerMessages::UtreexoProof(UtreexoProof {
+                    block_hash: hash,
+                    proof_hashes: vec![],
+                    targets: vec![],
+                    leaf_data: vec![],
+                })
+            } else {
+                PeerMessages::Block(signet_blocks().remove(&hash).unwrap())
+            };
+            assert!(
+                node.handle_peer_msg_common(late_reply, 0)
+                    .unwrap()
+                    .is_none()
+            );
+            node.check_for_timeout().unwrap();
+            assert_eq!(node.inflight, retried);
+            assert_eq!(node.peers[&0].state, PeerStatus::Ready);
+            assert_eq!(node.peers[&0].banscore, 0);
+            assert!(original.try_recv().is_err());
+            assert!(replacement.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn notfound_without_replacement_leaves_missing_data_for_normal_recovery() {
+        for proof in [false, true] {
+            let mut node = latency_node::<SyncNode>();
+            node.last_block_request = NUM_BLOCKS as u32 - 1;
+            node.witness_mode = WitnessMode::Witnessless;
+            node.peers.get_mut(&1).unwrap().state = PeerStatus::Awaiting;
+            let (sender, mut original) = unbounded_channel();
+            node.peers.get_mut(&0).unwrap().channel = sender;
+            let (sender, mut replacement) = unbounded_channel();
+            node.peers.get_mut(&1).unwrap().channel = sender;
+            let hash = node.chain.get_block_hash(1).unwrap();
+            let request = if proof {
+                node.blocks.insert(
+                    hash,
+                    InflightBlock {
+                        peer: 0,
+                        block: Arc::new(signet_blocks().remove(&hash).unwrap()),
+                        aux_data: None,
+                        processing_since: None,
+                    },
+                );
+                InflightRequests::UtreexoProof(hash)
+            } else {
+                InflightRequests::Blocks(hash)
+            };
+            node.inflight.insert(
+                request.clone(),
+                (
+                    0,
+                    Instant::now() - Duration::from_secs(SyncNode::REQUEST_TIMEOUT + 1),
+                ),
+            );
+            node.handle_peer_msg_common(PeerMessages::NotFound(Inventory::Block(hash)), 0)
+                .unwrap();
+
+            node.check_for_timeout().unwrap();
+            assert!(!node.inflight.contains_key(&request));
+            assert_eq!(node.unprocessed_blocks(), usize::from(proof));
+            if !proof {
+                assert_eq!(node.last_block_request, 0);
+            }
+            assert_eq!(node.peers[&0].state, PeerStatus::Ready);
+            assert_eq!(node.peers[&0].banscore, 0);
+            assert!(original.try_recv().is_err());
+
+            // No new inv is needed when a replacement becomes available.
+            node.handle_disconnection(0, 0).unwrap();
+            node.peers.get_mut(&1).unwrap().state = PeerStatus::Ready;
+            if proof {
+                node.ask_for_missed_proofs().unwrap();
+            } else {
+                node.request_blocks(vec![hash]).unwrap();
+            }
+            assert_eq!(node.inflight[&request].0, 1);
+            let retry = replacement.try_recv().unwrap();
+            if proof {
+                assert!(matches!(retry, NodeRequest::GetBlockProof((h, _, _)) if h == hash));
+            } else {
+                assert_eq!(
+                    retry,
+                    NodeRequest::GetBlock(vec![hash], WitnessMode::Witnessless)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn notfound_user_block_survives_original_peer_disconnect_and_returns_replacement() {
+        let mut node = latency_node::<RunningNode>();
+        node.witness_mode = WitnessMode::Witnessless;
+        let (sender, mut replacement) = unbounded_channel();
+        node.peers.get_mut(&1).unwrap().channel = sender;
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let block = signet_blocks().remove(&hash).unwrap();
+        // A cached sync block must not cause the overlapping user retry to be dropped.
+        node.blocks.insert(
+            hash,
+            InflightBlock {
+                peer: 0,
+                block: Arc::new(block.clone()),
+                aux_data: None,
+                processing_since: None,
+            },
+        );
+        let (sender, mut reply) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (0, Instant::now(), sender));
+
+        node.handle_peer_msg_common(PeerMessages::NotFound(Inventory::Block(hash)), 0)
+            .unwrap();
+        assert!(
+            node.handle_peer_msg_common(PeerMessages::Block(block.clone()), 0)
+                .unwrap()
+                .is_none()
+        );
+        node.handle_disconnection(0, 0).unwrap();
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        node.check_for_timeout().unwrap();
+        assert_eq!(node.inflight_user_requests[&UserRequest::Block(hash)].0, 1);
+        assert_eq!(
+            replacement.try_recv().unwrap(),
+            NodeRequest::GetBlock(vec![hash], WitnessMode::Full)
+        );
+        assert!(
+            node.handle_received_block(block.clone(), 1)
+                .unwrap()
+                .is_none()
+        );
+        match reply.await.unwrap() {
+            NodeResponse::Block(Some(received)) => assert_eq!(received, block),
+            response => panic!("expected the replacement block, got {response:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn notfound_user_block_without_replacement_returns_notfound() {
+        let mut node = latency_node::<RunningNode>();
+        node.peers.get_mut(&1).unwrap().state = PeerStatus::Awaiting;
+        let hash = node.chain.get_block_hash(1).unwrap();
+        let (sender, reply) = oneshot::channel();
+        node.inflight_user_requests
+            .insert(UserRequest::Block(hash), (0, Instant::now(), sender));
+
+        node.handle_peer_msg_common(PeerMessages::NotFound(Inventory::Block(hash)), 0)
+            .unwrap();
+        assert!(matches!(reply.await.unwrap(), NodeResponse::Block(None)));
+        node.check_for_timeout().unwrap();
+        assert_eq!(node.peers[&0].state, PeerStatus::Ready);
+        assert_eq!(node.peers[&0].banscore, 0);
+        assert!(
+            !node
+                .inflight_user_requests
+                .contains_key(&UserRequest::Block(hash))
+        );
+        assert!(!node.inflight.contains_key(&InflightRequests::Blocks(hash)));
     }
 }
